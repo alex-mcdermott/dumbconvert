@@ -114,7 +114,7 @@ class Group:
 
     @property
     def film_chosen(self) -> bool:
-        """A film stock was picked, or "No film stock": the roll can be analysed."""
+        """A film stock was picked, or "No film stock" on purpose: the field stops asking for one."""
         return bool(self.stock_id) or self.no_stock
 
     def label(self) -> tuple[str, str]:
@@ -127,7 +127,7 @@ class Group:
         return self.name, f"{film}  ·  {n} frame{"s" if n != 1 else ""}{state}"
 
 
-FILM_NEEDED = "Choose the film stock"   # a roll's card until it has one: colours and Lab print follow it
+FILM_NEEDED = "Choose the film stock"   # a roll's card until it has one: colours and Lab print follow it (a hint, nothing waits for it)
 
 
 # Settings that come from measuring or from the scanning setup, not from editing a frame.
@@ -170,10 +170,20 @@ class RollProgress(QWidget):
         lay.addWidget(self.bar)
         self._value = 0.0
         self.waiting = False                      # asking for the film stock, no bar
+        self.after_done = None                    # called once "roll analysed" has gone
         self._anim = QVariantAnimation(self, duration=260, easingCurve=QEasingCurve.OutCubic)
         self._anim.valueChanged.connect(self._set_drawn)
-        self._hide = QTimer(self, singleShot=True, interval=2500, timeout=self.hide)
+        self._hide = QTimer(self, singleShot=True, interval=2500, timeout=self._done_shown)
         self.hide()
+
+    def _done_shown(self):
+        self.hide()
+        if self.after_done:
+            self.after_done()
+
+    @property
+    def showing_done(self) -> bool:
+        return self._hide.isActive()
 
     def value(self) -> float:
         return self._value
@@ -191,18 +201,16 @@ class RollProgress(QWidget):
             self.show()
 
     def show_waiting(self, name: str):
-        """No analysis until the roll's film is chosen: say so, in the accent, without a bar."""
+        """The roll on screen has no film stock yet: ask for it, in the same grey, without a bar."""
         self._hide.stop()
         self.waiting = True
-        self.label.setText(f"{name}: choose the film stock to analyse the roll")
-        self.label.setStyleSheet(f"color: {ACCENT2}; font-size: 11px;")
+        self.label.setText(f"{name}: choose the film stock")
         self.bar.hide()
         self._appear()
 
     def _working(self):
         if self.waiting:
             self.waiting = False
-            self.label.setStyleSheet(f"color: {COLORS['text']}; font-size: 11px;")
             self.bar.show()
 
     def show_progress(self, name: str, frac: float):
@@ -3303,6 +3311,7 @@ class MainWindow(QMainWindow):
         self.signals.roll.connect(self.on_roll_analyzed)
         self.signals.roll_progress.connect(self.on_roll_progress)
         self.roll_progress = RollProgress()
+        self.roll_progress.after_done = self._show_roll_progress     # then ask for a missing film stock
         self.statusBar().addWidget(self.roll_progress)
 
         # While a control is moving: quick draft renders, back to back. Once it rests for a
@@ -5177,9 +5186,7 @@ class MainWindow(QMainWindow):
     def _update_roll_status(self, g: Group):
         if g is not self.group or g.kind != "roll":
             return
-        if not g.stock_id:
-            text = "Choose the film stock: the roll is analysed for it"
-        elif g.analyzing:
+        if g.analyzing:
             text = "Analysing the roll…"
         elif g.analyzed:
             text = f"Roll analysed: one colour baseline for {len(g.photos)} frame{'s' if len(g.photos) != 1 else ''}"
@@ -5229,12 +5236,9 @@ class MainWindow(QMainWindow):
         if not g or g.kind != "roll":
             return
         stock_id = self.stock_box.currentData() or ""
-        was_chosen = g.film_chosen
         g.no_stock = not stock_id                  # picking "No film stock" is a choice too
-        if stock_id == g.stock_id:
-            if not was_chosen:                     # nothing changes in the frames: just measure now
-                self._refresh_group_item(g)
-                self.analyze_roll(g)
+        if stock_id == g.stock_id:                 # nothing changes in the frames: nothing to measure again
+            self._refresh_group_item(g)
         else:
             self._set_roll_stock(g, stock_id)
         if not stock_id:
@@ -5270,17 +5274,10 @@ class MainWindow(QMainWindow):
 
     # ----- Roll analysis ---------------------------------------------------
     def analyze_roll(self, g: Group):
-        """Measure the roll for one colour baseline. Only once its film stock is chosen (the film
-        decides what is measured). A newer analysis cancels the one running: it stops at its next
-        frame and its result is dropped."""
+        """Measure the roll for one colour baseline, as soon as it is loaded (with no film stock it is
+        measured like "No film stock"; a stock chosen later measures it again). A newer analysis
+        cancels the one running: it stops at its next frame and its result is dropped."""
         if g.kind != "roll" or not g.photos:
-            return
-        if not g.film_chosen:                     # the film first: nothing to measure for yet
-            g.analysis_id += 1                    # one running for a film taken back stops
-            g.analyzing = g.analyzed = False
-            self._refresh_group_item(g)
-            self._update_roll_status(g)
-            self._show_roll_progress()
             return
         members = [ph for ph in g.photos if not ph.failed]
         frames = [(ph.path, ph.settings.copy()) for ph in members]
@@ -5321,15 +5318,18 @@ class MainWindow(QMainWindow):
 
     def _show_roll_progress(self):
         """The progress line follows the roll on screen if it is being analysed, else any roll that
-        is; a roll on screen with no film yet asks for it there."""
+        is; once nothing runs, a roll on screen with no film stock asks for it there."""
+        bar = self.roll_progress
         busy = [g for g in self.groups if g.kind == "roll" and g.analyzing]
         if busy:
             g = self.group if self.group in busy else busy[0]
-            self.roll_progress.show_progress(g.name, g.progress)
+            bar.show_progress(g.name, g.progress)
+        elif bar.showing_done:                    # "roll analysed" stays its moment, then this runs again
+            return
         elif self.group and self.group.kind == "roll" and not self.group.film_chosen and self.group in self.groups:
-            self.roll_progress.show_waiting(self.group.name)
-        elif self.roll_progress.waiting:
-            self.roll_progress.hide()
+            bar.show_waiting(self.group.name)
+        elif bar.waiting:
+            bar.hide()
 
     def on_roll_analyzed(self, g: Group, payload):
         mine, result = payload if isinstance(payload, tuple) else (g.analysis_id, payload)
@@ -7048,15 +7048,6 @@ class MainWindow(QMainWindow):
         menu): "Selected (n)" is offered and chosen first."""
         if not self.all_photos():
             self.statusBar().showMessage("Nothing to export yet.")
-            return
-        missing = [g for g in self.groups if g.kind == "roll" and g.photos and not g.film_chosen]
-        if missing:                               # the film decides the conversion: choose it first
-            g = missing[0]
-            if g is not self.group:
-                self.show_group(g)
-            exif_panel.flash(self.stock_box)
-            names = ", ".join(m.name for m in missing)
-            self.statusBar().showMessage(f"Choose the film stock first: {names}", 5000)
             return
         sel = [self.photos[self.grid.row(i)] for i in self.grid.selectedItems()]
         extra = dict(self.export_extra)

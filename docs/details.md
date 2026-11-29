@@ -12,14 +12,15 @@ When you add scans you choose how they are analysed:
   a red wall or a sunset left out), and the roll gets **one colour baseline** and one
   grey axis for cast removal (a frame with no grey in it is balanced like its neighbours).
   Each frame keeps its own brightness range, and an unusual frame keeps its own measurement. This is what lab scanners do: the Frontier reads the
-  whole order before correcting colour. Choose the **film stock** first (type to search NegPy's
-  catalogue of negative stocks, pick "Other colour negative" / "Other B&W negative", or "No film
-  stock"): the roll is analysed once one is chosen, and until then the field and the roll ask for it.
+  whole order before correcting colour. The roll is analysed as soon as it loads, and can be
+  exported straight away. The **film stock** field (highlighted) and the line at the foot of the window ask for a stock until one is chosen (type to
+  search NegPy's catalogue of negative stocks, pick "Other colour negative" / "Other B&W negative",
+  or "No film stock", which is how the roll was already analysed, so it measures nothing again):
   - B&W stocks convert in B&W automatically;
   - colour stocks use their own dye-unmix (crosstalk) matrix when NegPy ships one, and their own
     Lab print colours (see below); respools of Kodak Vision3 (CineStill, Flic Film, Silbersalz35)
     use Vision3's;
-  - changing the stock while the roll is being analysed starts a new analysis at once;
+  - choosing or changing the stock analyses the roll again (at once, even mid-analysis);
   - film, camera, roll name and frame number are written into the exported file (EXIF/XMP).
     The scan's own EXIF is not copied, because it names the scanning camera.
 - **Single frames** (drop on the right half): each picture is analysed on its own.

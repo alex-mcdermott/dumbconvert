@@ -417,9 +417,6 @@ class ExportScopeTest(AppTestCase):
             seen["items"] = [dlg.scope.itemText(i) for i in range(dlg.scope.count())]
             seen["current"] = dlg.scope.currentText()
             return 0                               # cancelled: nothing is exported
-        for g in self.win.groups:                  # export asks for every roll's film first
-            if g.kind == "roll" and not g.stock_id:
-                g.stock_id = "other-color"
         real = app.ExportDialog.exec
         app.ExportDialog.exec = capture
         try:
@@ -1434,39 +1431,51 @@ class TopRowAndAccentTest(AppTestCase):
         self.assertEqual(set(app.ACCENTS), {"purple", "blue", "gold", "teal"})
 
 
-class FilmFirstTest(AppTestCase):
-    """The film stock (or "No film stock") is chosen before anything is measured: the roll waits for
-    it, says so, and cannot be exported; changing it while an analysis runs starts a new one at once."""
+class FilmStockTest(AppTestCase):
+    """A roll is analysed and can be exported as soon as it loads, film stock or not; the stock field
+    asks for one, and a stock chosen (or changed mid-analysis) measures the roll again at once."""
 
-    def test_the_roll_waits_for_its_film(self):
+    def test_the_roll_does_not_wait_for_its_film(self):
         win = self.open_roll(3)
         g = win.group
-        self.assertFalse(g.analyzing or g.analyzed, "the roll was analysed before its film was chosen")
+        idle(win, 300)
+        self.assertTrue(g.analyzed, "the roll waited for a film stock")
         self.assertTrue(win.stock_box.property("needed"), "the film stock field does not ask to be chosen")
         bar = win.roll_progress
-        self.assertTrue(bar.isVisible() and bar.waiting)
+        bar._hide.setInterval(50)                     # "roll analysed" goes quicker here
+        idle(win, 30)
+        self.assertTrue(bar.isVisible() and bar.waiting, "the line at the foot does not ask for the film")
         self.assertIn("choose the film stock", bar.label.text())
-        win.open_export()
-        self.assertIn("Choose the film stock first", win.statusBar().currentMessage())
-        win._set_roll_stock(g, "other-color")
+        self.assertNotIn("analyse", bar.label.text(), "the roll is already analysed")
+        self.assertEqual(bar.label.palette().color(bar.label.foregroundRole()).name(), app.COLORS["text"],
+                         "the line is not in the normal text grey")
+        opened = []
+        real = app.ExportDialog.exec
+        app.ExportDialog.exec = lambda dlg: opened.append(dlg) or 0
+        try:
+            win.open_export()
+        finally:
+            app.ExportDialog.exec = real
+        self.assertTrue(opened, "export waited for a film stock")
+        first = g.analysis_id
+        win._set_roll_stock(g, "other-color")         # a stock: measured again for it
+        self.assertEqual(g.analysis_id, first + 1)
         idle(win, 300)
         self.assertTrue(g.analyzed)
-        self.assertFalse(bar.waiting)
-        self.assertEqual(bar.label.palette().color(bar.label.foregroundRole()).name(), app.COLORS["text"],
-                         "the analysis line is not in the normal text grey")
-        win._set_roll_stock(g, "")                    # taken back: waits again
-        self.assertFalse(g.analyzed or g.analyzing)
-        self.assertTrue(bar.waiting)
+        self.assertFalse(bar.waiting, "the line still asks once a film is chosen")
 
     def test_no_film_stock_is_a_choice_too(self):
         win = self.open_roll(3)
         g = win.group
         box = win.stock_box
+        idle(win, 300)
+        measured = g.analysis_id
         box.setCurrentIndex(box.findData(""))          # "No film stock", picked on purpose
         win.on_stock_changed(box.currentIndex())
         idle(win, 300)
         self.assertTrue(g.no_stock and g.film_chosen)
-        self.assertTrue(g.analyzed, "choosing No film stock did not let the roll be analysed")
+        self.assertEqual(g.analysis_id, measured, "No film stock measured the roll again: nothing changed")
+        self.assertTrue(g.analyzed)
         self.assertFalse(box.property("needed"))
         self.assertIn("No film stock", g.label()[1])
         self.assertEqual(box.lineEdit().text(), "No film stock")
@@ -1482,6 +1491,7 @@ class FilmFirstTest(AppTestCase):
     def test_each_roll_keeps_its_own_film(self):
         self.win = win = window()
         win.add_rolls([test_roll(2, name="Roll A"), test_roll(2, name="Roll B")])
+        win.roll_progress._hide.setInterval(50)       # "roll analysed" goes quicker here
         idle(win)
         a, b = win.groups[0], win.groups[1]
         win.show_group(a)
@@ -1489,8 +1499,9 @@ class FilmFirstTest(AppTestCase):
         idle(win, 300)
         win.show_group(b)
         self.assertTrue(win.stock_box.property("needed"), "the second roll took the first roll's film")
+        self.assertEqual(b.photos[0].settings.film, "Generic C41", "the second roll took the first roll's film")
+        idle(win, 300)                                # both rolls measured, "roll analysed" has had its moment
         self.assertIn("choose the film stock", win.roll_progress.label.text())
-        self.assertFalse(b.analyzed)
         win.show_group(a)
         self.assertFalse(win.stock_box.property("needed"))
         self.assertEqual(win.stock_box.currentData(), "other-color")
