@@ -47,8 +47,8 @@ CMY_BALANCE = (1.0, 0.87, 1.40)
 # spektrafilm): a ColorChecker exposed on each film, scanned under a high-CRI white LED by real
 # camera sensors and converted here, against the same negative printed on the paper its maker
 # pairs it with. Per colour-mixer band (red .. magenta): the hue turn in degrees and the chroma
-# factor taking this conversion to the print. Stocks without data get the Kodak average (the
-# stocks most people shoot). tools/print_character/README.md tells how the numbers were made.
+# factor taking this conversion to the print. Fujifilm stocks without data get the Fujifilm average,
+# every other stock the Kodak average (the stocks most people shoot). tools/print_character/README.md tells how the numbers were made.
 PRINT_CHARACTER = {
     "Kodak Gold 200 (approx)": ((-6.3, -8.3, -12.0, -5.5, -2.9, -8.8, -3.0, -8.7),
                                 (1.01, 0.95, 0.82, 0.68, 1.06, 1.01, 0.85, 1.05)),
@@ -81,6 +81,9 @@ PRINT_CHARACTER = {
 }
 PRINT_CHARACTER_DEFAULT = ((-4.6, -9.3, -14.3, -7.2, -5.8, -13.0, -4.7, -7.7),
                            (1.03, 0.96, 0.84, 0.68, 1.01, 0.93, 0.79, 1.03))
+_FUJI_DATA = [v for k, v in PRINT_CHARACTER.items() if k.startswith("Fujicolor")]   # C200, X-TRA 400, Pro 400H
+PRINT_CHARACTER_FUJI = tuple(tuple(round(float(np.mean(col)), 2) for col in zip(*(d[i] for d in _FUJI_DATA)))
+                             for i in (0, 1))
 # The print is ~9 % less colourful than this conversion overall (Kodak average): that part is left
 # out, so the look turns hues rather than dulling; a stock keeps its own difference from the average.
 # The look only ever takes colour away: this conversion is already more colourful than the print, and
@@ -92,7 +95,8 @@ LAB_PRINT = "lab"
 
 def print_character(film: str) -> tuple[tuple, tuple]:
     """The Lab print look of a film as colour-mixer values (hue, saturation per band)."""
-    hue, chroma = PRINT_CHARACTER.get(film, PRINT_CHARACTER_DEFAULT)
+    hue, chroma = PRINT_CHARACTER.get(film) or (
+        PRINT_CHARACTER_FUJI if film.startswith("Fujicolor") else PRINT_CHARACTER_DEFAULT)
     from negpy.features.lab.logic import HSL_HUE_DEGREES
     return (tuple(PRINT_STRENGTH * h / HSL_HUE_DEGREES for h in hue),
             tuple(PRINT_STRENGTH * min(c / PRINT_CHROMA_REF - 1.0, 0.0) for c in chroma))

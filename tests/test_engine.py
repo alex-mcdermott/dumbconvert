@@ -522,6 +522,15 @@ class LabPrintTest(unittest.TestCase):
         for name in engine.PRINT_CHARACTER:
             self.assertIn(name, engine.films(), f"{name} is not a film DumbConvert offers")
 
+    def test_fujifilm_stocks_get_fujifilm_colours(self):
+        fuji, kodak = engine.print_character("Fujicolor Superia X-TRA 400 (approx)"), engine.print_character("Generic C41")
+        for stock in ("Fujifilm Superia Premium 400", "Fujifilm 200", "Fujifilm 400", "Fujifilm Fujicolor 100"):
+            d = next(d for d in engine.film_stocks() if d["displayName"] == stock)
+            hue, _ = engine.print_character(engine.crosstalk_for_stock(d))
+            self.assertGreater(hue[2], -0.1, f"{stock}: yellows turn amber like Kodak's, not lemon like Fujifilm's")
+            self.assertNotEqual(hue, kodak[0], f"{stock} got the Kodak average")
+        self.assertGreater(fuji[0][2], 0)
+
     def test_it_never_makes_a_colour_stronger(self):
         # Fujifilm reds were pushed +31 %: reds went neon and skin turned red (Reddit, Superia)
         for name in (*engine.PRINT_CHARACTER, "Generic C41"):
