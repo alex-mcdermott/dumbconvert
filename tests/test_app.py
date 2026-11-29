@@ -1141,7 +1141,8 @@ class RefineTabsTest(AppTestCase):
         win.temp_picker.click()
         a = shown_picture(win)
         grey = np.argwhere((np.abs(a.astype(int) - a.mean(-1, keepdims=True)).max(-1) < 40) & (a.mean(-1) > 120))
-        y, x = grey[len(grey) // 2]
+        warm = a[grey[:, 0], grey[:, 1]].astype(int)
+        y, x = grey[np.argmax(warm[:, 0] - warm[:, 2])]     # the grey the warm cast shows most on
         win.on_picked(QPointF(x / (a.shape[1] - 1), y / (a.shape[0] - 1)))
         idle(win)
         self.assertFalse(win.preview.picking, "one click per pick")

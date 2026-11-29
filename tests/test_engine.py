@@ -522,6 +522,11 @@ class LabPrintTest(unittest.TestCase):
         for name in engine.PRINT_CHARACTER:
             self.assertIn(name, engine.films(), f"{name} is not a film DumbConvert offers")
 
+    def test_it_never_makes_a_colour_stronger(self):
+        # Fujifilm reds were pushed +31 %: reds went neon and skin turned red (Reddit, Superia)
+        for name in (*engine.PRINT_CHARACTER, "Generic C41"):
+            self.assertLessEqual(max(engine.print_character(name)[1]), 0.0, f"{name} boosts a colour")
+
     def test_it_changes_colour_film_only(self):
         f = test_file(dust=False)
         lab = engine.preview(f, engine.Settings(), 300).astype(float)

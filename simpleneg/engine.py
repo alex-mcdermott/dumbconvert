@@ -83,6 +83,8 @@ PRINT_CHARACTER_DEFAULT = ((-4.6, -9.3, -14.3, -7.2, -5.8, -13.0, -4.7, -7.7),
                            (1.03, 0.96, 0.84, 0.68, 1.01, 0.93, 0.79, 1.03))
 # The print is ~9 % less colourful than this conversion overall (Kodak average): that part is left
 # out, so the look turns hues rather than dulling; a stock keeps its own difference from the average.
+# The look only ever takes colour away: this conversion is already more colourful than the print, and
+# a band above the average (Fujifilm reds, +31 % on Superia X-TRA) made reds and skin go neon.
 PRINT_CHROMA_REF = 0.91
 PRINT_STRENGTH = 0.7    # of the measured difference: the look, kept subtle (sliders adjust on top)
 LAB_PRINT = "lab"
@@ -93,7 +95,7 @@ def print_character(film: str) -> tuple[tuple, tuple]:
     hue, chroma = PRINT_CHARACTER.get(film, PRINT_CHARACTER_DEFAULT)
     from negpy.features.lab.logic import HSL_HUE_DEGREES
     return (tuple(PRINT_STRENGTH * h / HSL_HUE_DEGREES for h in hue),
-            tuple(PRINT_STRENGTH * (c / PRINT_CHROMA_REF - 1.0) for c in chroma))
+            tuple(PRINT_STRENGTH * min(c / PRINT_CHROMA_REF - 1.0, 0.0) for c in chroma))
 
 
 def _mixer(st: "Settings") -> tuple[tuple, tuple]:
@@ -192,7 +194,7 @@ class Settings:
     light: str = "white"         # the scanning light, from Settings: "white" (broadband panel) or "rgb" (narrowband LEDs)
     crosstalk: float = 1.0       # 0 = off .. 1 = full matrix. White light mixes the layers: unmix fully
     cast_removal: float = 0.2    # NegPy default 0.5
-    skin_protection: float = 0.25   # NegPy default 0.5
+    skin_protection: float = 0.5    # NegPy's default: lower let skin go red on warm stocks (Fujifilm)
     border: float = 0.05         # fraction of each edge ignored when measuring
     # Vignetting fix (same for the whole roll: it belongs to the scanning setup)
     flat_field: str | None = None   # photo of the bare light panel: evens out light falloff and vignetting

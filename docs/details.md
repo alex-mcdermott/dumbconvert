@@ -194,11 +194,10 @@ DumbConvert starts from a more film-like setup than NegPy's neutral defaults:
 
 | Setting | NegPy default | DumbConvert | Why |
 |---|---|---|---|
-| Look | Digital (a straight conversion) | Lab print | A straight scan conversion leaves out what printing on photo paper does to a negative's colour. Lab print adds it back, per film stock, from the makers' data sheets: a spectral simulation of each film exposed, scanned under a white LED by real camera sensors, and printed on the paper its maker pairs it with (`PRINT_CHARACTER` in `engine.py`, method in `tools/print_character/`). Kodak stocks turn yellows toward amber and blues toward teal with quieter greens; Fujifilm keeps lemon yellows and cooler greens. 70 % of the measured hue turns, with the overall colourfulness left as it is. |
+| Look | Digital (a straight conversion) | Lab print | A straight scan conversion leaves out what printing on photo paper does to a negative's colour. Lab print adds it back, per film stock, from the makers' data sheets: a spectral simulation of each film exposed, scanned under a white LED by real camera sensors, and printed on the paper its maker pairs it with (`PRINT_CHARACTER` in `engine.py`, method in `tools/print_character/`). Kodak stocks turn yellows toward amber and blues toward teal with quieter greens; Fujifilm keeps lemon yellows and cooler greens. 70 % of the measured hue turns, with the overall colourfulness left as it is; a colour is only ever made quieter, never stronger. |
 | Crosstalk | off | the film's dye matrix (Generic C41 or the roll's stock), 1.0 | Under white light a camera mixes the dye layers a little; the film's own matrix unmixes the film. |
 | Dye Separation | 1.0 | 1.1 (white light) | A small overall lift for what a broadband light and a Bayer sensor lose. |
 | Cast Removal | 0.5 | 0.2 | Less neutralizing keeps the film's own colour character. |
-| Skin Protection | 0.5 | 0.25 | Less damping of warm tones. |
 
 To expose another NegPy control, find its field in `vendor/negpy/negpy/features/*/models.py`
 (the comments there say what it does), add it to `Settings` in `engine.py`,
