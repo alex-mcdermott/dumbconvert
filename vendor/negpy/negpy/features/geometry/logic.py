@@ -870,8 +870,35 @@ def meter_detection_key(geometry: GeometryConfig, shape: Tuple[int, ...]) -> str
 
 def resolve_meter_rect(img: ImageBuffer, geometry: GeometryConfig, preview_size: float) -> Optional[Tuple[float, float, float, float]]:
     """The picture box the meters read on a frame with no crop: the rect Auto Crop would keep, when the film
-    sits in an opaque holder or on bare light. None when the film fills the frame, which is metered whole."""
-    return resolve_autocrop_rect(img, geometry, preview_size, require_film_box=True)
+    sits in an opaque holder or on bare light, or when the bare light shows around the picture without a closed
+    film box (sprocket holes of a strip that runs off the frame's edges). None when the film fills the frame,
+    which is metered whole."""
+    return resolve_autocrop_rect(img, geometry, preview_size, require_film_box=True, bare_light_box=True)
+
+
+def _film_box_stands_out(img: np.ndarray) -> bool:
+    """A film box shows against a holder or bed (not a film filling the frame or running off its edges)."""
+    return _detect_film_bounds(_normalize_detection_input(img, AUTOCROP_DETECT_RES)[0]) is not None
+
+
+# Blue P99.5 outside the Auto Crop box over inside it, above which the bare light shows around the picture.
+# The orange mask holds a C-41 base's blue far under the light's; film rebate alone stays near 1 (1.0 to 1.6
+# measured on camera scans), sprocket holes on bare light read 2.5 to 6.6.
+BARE_LIGHT_RATIO = 2.0
+
+
+def _bare_light_around(img: np.ndarray, rect: tuple[float, float, float, float]) -> bool:
+    """True when the light itself shows outside `rect` (normalized x1, y1, x2, y2 of `img`)."""
+    if img.ndim < 3 or img.shape[2] < 3:
+        return False
+    h, w = img.shape[:2]
+    x1, y1, x2, y2 = int(rect[0] * w), int(rect[1] * h), round(rect[2] * w), round(rect[3] * h)
+    inside = np.zeros((h, w), bool)
+    inside[y1:y2, x1:x2] = True
+    if inside.all() or not inside.any():
+        return False
+    blue = img[..., 2]
+    return float(np.percentile(blue[~inside], 99.5)) > BARE_LIGHT_RATIO * max(float(np.percentile(blue[inside], 99.5)), 1e-6)
 
 
 def resolve_autocrop_rect(
@@ -879,11 +906,13 @@ def resolve_autocrop_rect(
     geometry: GeometryConfig,
     preview_size: float,
     require_film_box: bool = False,
+    bare_light_box: bool = False,
 ) -> Optional[Tuple[float, float, float, float]]:
     """The auto crop as a normalized rect in transformed-image space; the caller freezes it, so later renders crop
     the same at any resolution. Runs at AUTOCROP_DETECT_RES in GeometryProcessor order (rot90 -> flips -> fine
     rotation -> distortion -> keystone). Excludes Crop Offset, which get_manual_rect_coords adds per render; None when
-    too small, or with `require_film_box` when no film box stands out from a holder or bed."""
+    too small, or with `require_film_box` when no film box stands out from a holder or bed (unless `bare_light_box`
+    and the bare light shows around the picture)."""
     tmp, _ = _normalize_detection_input(img, AUTOCROP_DETECT_RES)
     tmp = apply_geometry_orientation(tmp, geometry.rotation, geometry.flip_horizontal, geometry.flip_vertical)
     tmp = np.ascontiguousarray(tmp.astype(np.float32, copy=False))
@@ -898,7 +927,8 @@ def resolve_autocrop_rect(
     rh, rw = tmp.shape[:2]
     if rh < 2 or rw < 2:
         return None
-    if require_film_box and _detect_film_bounds(_normalize_detection_input(tmp, AUTOCROP_DETECT_RES)[0]) is None:
+    no_film_box = require_film_box and not _film_box_stands_out(tmp)
+    if no_film_box and not bare_light_box:
         return None
     y1, y2, x1, x2 = get_autocrop_coords(
         tmp,
@@ -912,7 +942,10 @@ def resolve_autocrop_rect(
     )
     if y2 - y1 < 2 or x2 - x1 < 2:
         return None
-    return (x1 / rw, y1 / rh, x2 / rw, y2 / rh)
+    rect = (x1 / rw, y1 / rh, x2 / rw, y2 / rh)
+    if no_film_box and not _bare_light_around(tmp, rect):
+        return None
+    return rect
 
 
 def _pre_keystone_point(

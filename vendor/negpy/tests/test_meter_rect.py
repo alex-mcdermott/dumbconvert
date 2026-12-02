@@ -45,6 +45,34 @@ def test_a_frame_the_film_fills_has_no_meter_rect():
     assert resolve_meter_rect(_frame(False), GeometryConfig(), 1600.0) is None
 
 
+def _strip(holes: bool) -> np.ndarray:
+    """A camera scan of a strip in a holder, running off both side edges: the picture between two
+    rebates, whose sprocket holes (`holes`) let the bare light through."""
+    rng = np.random.default_rng(1)
+    h, w = 600, 900
+    img = np.full((h, w, 3), 3e-4, np.float32)               # the holder above and below the strip
+    img[40:560] = (0.70, 0.45, 0.25)                        # clear film base
+    if holes:
+        for x in range(20, w, 60):
+            img[55:85, x:x + 30] = 0.95
+            img[515:545, x:x + 30] = 0.95
+    yy, xx = np.mgrid[110:490, 0:w]
+    img[110:490] = _negative(0.15 + 0.5 * xx / (w - 1) + 0.15 * np.sin(yy / 23.0), rng)
+    return img
+
+
+def test_bare_light_around_the_picture_is_kept_out_of_the_meters(monkeypatch):
+    # A strip whose film box does not stand out (a real X-T5 scan of one read blue: the sprocket
+    # holes' light was metered as the clearest film)
+    from negpy.features.geometry import logic
+
+    monkeypatch.setattr(logic, "_film_box_stands_out", lambda img: False)
+    rect = resolve_meter_rect(_strip(True), GeometryConfig(), 1600.0)
+    assert rect is not None, "the sprocket holes' bare light is metered as film"
+    assert rect[1] >= 85 / 600 and rect[3] <= 515 / 600, "the meter box still holds a sprocket row"
+    assert resolve_meter_rect(_strip(False), GeometryConfig(), 1600.0) is None, "a rebate alone is not bare light"
+
+
 def test_the_meter_key_follows_the_geometry_and_the_source_shape():
     g = GeometryConfig()
     assert meter_detection_key(g, (600, 900)) != meter_detection_key(replace(g, rotation=1), (600, 900))

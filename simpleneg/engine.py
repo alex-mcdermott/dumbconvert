@@ -1393,8 +1393,7 @@ def analyze_roll(frames: list[tuple[Path, Settings]], progress=None) -> tuple[tu
             neutral_axis_tuple(axis) if axis is not None else None)
 
 
-# For a roll whose film is not known: choosing the film is required before a roll is analysed,
-# so these let it go ahead (colour: Generic C41 and the average Lab print).
+# For a roll whose film is not in the list (colour: Generic C41 and the average Lab print).
 OTHER_STOCKS = [
     {"id": "other-color", "displayName": "Other colour negative", "manufacturer": "", "stockName": "",
      "colorType": "ColorNegative", "notes": "A colour negative not in the list"},
