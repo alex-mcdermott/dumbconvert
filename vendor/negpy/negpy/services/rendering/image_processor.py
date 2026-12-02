@@ -1088,8 +1088,8 @@ class ImageProcessor:
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Decode one RAW to sensor-native (output_color=raw), linear RGB.
 
-        `fast` allows a half-size decode (contact-sheet tiles); ignored where
-        half_size would distort colors (see _use_half_size_decode).
+        `fast` allows a half-size decode (contact-sheet tiles), or a linear demosaic on
+        X-Trans, where half_size would distort colors (see _use_half_size_decode).
 
         `wb_override` decodes on someone else's white balance instead of this file's own.
         Frames of one bracket must share a scale or the exposure ratios solved between them
@@ -1136,6 +1136,9 @@ class ImageProcessor:
                 use_camera_wb_flag = False
                 wb_for_gain = None
             post_kw: Dict[str, Any] = {"half_size": True} if fast and _use_half_size_decode(raw) else {}
+            if fast and is_xtrans(raw):
+                # Markesteijn runs on one core; a shrunk render cannot tell linear interpolation from it
+                algo = rawpy.DemosaicAlgorithm.LINEAR
             # NonStandardFileWrapper has no camera calibration to read; its postprocess ignores user_sat anyway.
             user_sat = None if isinstance(raw, NonStandardFileWrapper) else _user_sat(raw)
             rgb = raw.postprocess(

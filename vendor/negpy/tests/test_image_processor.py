@@ -140,6 +140,45 @@ def test_use_half_size_decode_rules(monkeypatch) -> None:
     assert not ip._use_half_size_decode(wrapper)
 
 
+def test_a_fast_xtrans_decode_interpolates_linearly(monkeypatch) -> None:
+    """Markesteijn runs on one core: a shrunk render takes the linear demosaic, a full one keeps it."""
+    from unittest.mock import patch
+
+    import rawpy
+
+    import negpy.services.rendering.image_processor as ip
+
+    class _Raw:
+        raw_type = rawpy.RawType.Flat
+        raw_pattern = np.zeros((6, 6), dtype=np.uint8)
+        camera_whitebalance = (1.0, 1.0, 1.0, 1.0)
+        rgb_xyz_matrix = None
+        white_level = 16383
+        camera_white_level_per_channel = None
+        black_level_per_channel = [0, 0, 0, 0]
+
+        def __init__(self) -> None:
+            self.seen: dict = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def postprocess(self, **kwargs):
+            self.seen.update(kwargs)
+            return np.zeros((6, 6, 3), dtype=np.uint16)
+
+    for fast, algorithm in ((True, rawpy.DemosaicAlgorithm.LINEAR), (False, rawpy.DemosaicAlgorithm.AHD)):
+        raw = _Raw()
+        with patch.object(ip, "loader_factory") as lf:
+            lf.get_loader.return_value = (raw, {})
+            ImageProcessor()._decode_sensor_rgb("/x.raf", linear_raw=True, fast=fast)
+        assert raw.seen["demosaic_algorithm"] == algorithm
+        assert "half_size" not in raw.seen
+
+
 def _fake_decode_recorder(calls, record=None):
     def fake(
         file_path,
