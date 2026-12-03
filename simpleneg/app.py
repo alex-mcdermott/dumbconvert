@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
-from . import engine, exif_panel, keys
+from . import engine, exif_panel, keys, pro
 
 APP_NAME = "DumbConvert"
 PREVIEW_SIZE = 1600   # long edge of the live preview
@@ -85,6 +85,7 @@ class Photo:
     exif: dict = field(default_factory=dict)      # this frame's own EXIF values (else the roll's)
     exported: str = ""        # the settings it was last exported with (to know what would be lost on quit)
     levelled: float = 0.0     # the angle Auto crop straightened it by (taken back when Auto goes off)
+    samplers: list = field(default_factory=list)  # colour samplers (Pro toolbar): QPointF, 0..1 of the picture
 
 
 @dataclass(eq=False)
@@ -461,8 +462,8 @@ class FlowLayout(QLayout):
             x = rect.x() + max(0, (rect.width() - width) // 2)
             row_h = max(it.sizeHint().height() for it in items)
             for it in items:
-                if move:
-                    it.setGeometry(QRect(QPoint(x, y), it.sizeHint()))
+                if move:                                 # centred on the row: a taller item never lifts the rest
+                    it.setGeometry(QRect(QPoint(x, y + (row_h - it.sizeHint().height()) // 2), it.sizeHint()))
                 x += it.sizeHint().width() + self.spacing()
             y += row_h + self.spacing()
         return max(0, y - self.spacing() - rect.y())
@@ -628,7 +629,7 @@ def button(text: str, slot=None, name: str = "") -> QPushButton:
 
 # Preferences: the few choices that outlive a session (the Settings tab). Stored by macOS in
 # ~/Library/Preferences, next to the key bindings and the camera / lens presets.
-PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple"}
+PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple", "pro": False}
 
 
 def pref(key: str):
@@ -904,6 +905,43 @@ def _icon_negative(p: QPainter, _arg=None):
     p.drawRect(QRectF(6.0, 8.5, 8.0, 3.0))
 
 
+def _icon_clipping(p: QPainter, _arg=None):
+    """Clipping: a square split on its diagonal, one half filled."""
+    p.drawRect(QRectF(4.0, 4.0, 12.0, 12.0))
+    half = QPainterPath()
+    half.moveTo(16.0, 4.0)
+    half.lineTo(16.0, 16.0)
+    half.lineTo(4.0, 16.0)
+    half.closeSubpath()
+    p.fillPath(half, p.pen().color())
+
+
+def _icon_sampler(p: QPainter, _arg=None):
+    """A colour sampler: a small ring with a cross through it."""
+    p.drawEllipse(QPointF(10, 10), 4.5, 4.5)
+    for a, b in (((10, 2.5), (10, 6.0)), ((10, 14.0), (10, 17.5)), ((2.5, 10), (6.0, 10)), ((14.0, 10), (17.5, 10))):
+        p.drawLine(QPointF(*a), QPointF(*b))
+
+
+def _icon_loupe(p: QPainter, _arg=None):
+    """A magnifying glass."""
+    p.drawEllipse(QPointF(8.5, 8.5), 5.0, 5.0)
+    p.drawLine(QPointF(12.2, 12.2), QPointF(16.5, 16.5))
+
+
+def _icon_mask(p: QPainter, _arg=None):
+    """Colour mask: a drop, half filled."""
+    drop = QPainterPath()
+    drop.moveTo(10.0, 3.0)
+    drop.cubicTo(13.5, 7.5, 15.5, 10.0, 15.5, 12.5)
+    drop.arcTo(QRectF(4.5, 7.0, 11.0, 11.0), 0.0, -180.0)
+    drop.cubicTo(4.5, 10.0, 6.5, 7.5, 10.0, 3.0)
+    p.drawPath(drop)
+    half = QPainterPath()
+    half.addRect(QRectF(10.0, 2.0, 7.0, 17.0))
+    p.fillPath(drop.intersected(half), p.pen().color())
+
+
 def tool_plate(groups: list[list[QWidget]]) -> QFrame:
     """A toolbar: one plate, its buttons flat on it, groups split by a thin divider."""
     plate = QFrame()
@@ -920,7 +958,7 @@ def tool_plate(groups: list[list[QWidget]]) -> QFrame:
             row.addWidget(div, 0, Qt.AlignVCenter)
             row.addSpacing(4)
         for w in group:
-            row.addWidget(w)
+            row.addWidget(w, 0, Qt.AlignVCenter)     # a taller member (the histogram) never stretches the buttons
     return plate
 
 
@@ -1036,8 +1074,66 @@ SYNC_GROUPS = {
     "points": ("Whites and blacks", ("white_point", "black_point")),
     "mixer": ("Colour mixer", ("hsl_hue", "hsl_saturation", "hsl_luminance")),
     "framing": ("Crop and rotation", ("rotation", "mirror", "fine_rotation", "crop", "auto_crop")),
+    "samplers": ("Colour samplers", ()),      # Pro toolbar: the frame's samplers, not an edit
 }
 SYNC_DEFAULT = ["exposure", "saturation", "colour", "tone", "refine", "points", "mixer", "paper"]    # framing differs frame to frame
+
+
+class Switch(QPushButton):
+    """An on/off switch like iOS: a pill whose knob slides across, the track in the accent colour while on."""
+
+    W, H = 40, 24
+
+    def __init__(self, on: bool = False):
+        super().__init__()
+        self.setCheckable(True)
+        self.setChecked(on)
+        self.setFixedSize(self.W, self.H)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._pos = 1.0 if on else 0.0                # the knob: 0 left (off) .. 1 right (on)
+        self._slide = QVariantAnimation(self)
+        self._slide.setDuration(160)
+        self._slide.setEasingCurve(QEasingCurve.OutCubic)
+        self._slide.valueChanged.connect(self._moved)
+        self.toggled.connect(self._glide)
+
+    def _moved(self, v):
+        self._pos = float(v)
+        self.update()
+
+    def _glide(self, on: bool):
+        self._slide.stop()
+        if not self.isVisible():
+            self._moved(1.0 if on else 0.0)
+            return
+        self._slide.setStartValue(self._pos)
+        self._slide.setEndValue(1.0 if on else 0.0)
+        self._slide.start()
+
+    def sizeHint(self):
+        return QSize(self.W, self.H)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(0.5, 0.5, self.W - 1, self.H - 1)
+        off, on = QColor(COLORS["track"]), QColor(COLORS["accent"])
+        if self._slide.state() != QVariantAnimation.Running:   # set in code with its signals blocked too
+            self._pos = 1.0 if self.isChecked() else 0.0
+        t = self._pos
+        track = QColor(int(off.red() + (on.red() - off.red()) * t), int(off.green() + (on.green() - off.green()) * t),
+                       int(off.blue() + (on.blue() - off.blue()) * t))
+        p.setPen(Qt.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        d = self.H - 4.0
+        knob = QRectF(2.0 + t * (self.W - 4.0 - d), 2.0, d, d)
+        p.setBrush(QColor(0, 0, 0, 60))                    # a soft shadow under the knob
+        p.drawEllipse(knob.translated(0, 1))
+        p.setBrush(QColor("#ffffff") if self.isEnabled() else QColor(COLORS["muted"]))
+        p.drawEllipse(knob)
+        p.end()
 
 
 class LineSlider(QWidget):
@@ -1542,7 +1638,7 @@ class Backdrop(QWidget):
         if ph is not None and ph.zoomed() and ph.isVisible():
             if not self.black:
                 p.fillRect(self.rect(), QColor(COLORS["bg"]))
-            pix = ph.hires or ph.source
+            pix = ph.shown(ph.hires or ph.source)
             r = ph.view_rect().translated(QPointF(ph.mapTo(self, QPoint(0, 0))))
             p.setRenderHint(QPainter.SmoothPixmapTransform)
             p.drawPixmap(r, pix, QRectF(pix.rect()))
@@ -2377,6 +2473,10 @@ class PreviewLabel(QLabel):
     area_removed = Signal(QPointF)       # right-click: take away the area under this point
     brush_wheel = Signal(int)
     zoom_changed = Signal(float)          # 1.0 = fit (the furthest out)
+    pixels_changed = Signal()             # a new picture is shown (the histogram follows)
+    samplers_full = Signal()              # a click for one colour sampler too many
+    band_clicked = Signal(int)            # Colour mask: a click on a colour (its mixer band)
+    _view_ready = Signal(object, object)  # (cache key, QImage): a full-resolution colour mask
 
     def __init__(self):
         super().__init__()
@@ -2440,6 +2540,188 @@ class PreviewLabel(QLabel):
         self._panned = False
         self._hint_timer = QTimer(singleShot=True, interval=1200)
         self._hint_timer.timeout.connect(self.update)
+        # Pro toolbar: its tools draw only while the strip shows (`pro`); none changes the picture itself
+        self.pro = False
+        self.clipping = False
+        self.mask = False
+        self.mask_band: int | None = None     # the colour mixer band the mask shows
+        self.loupe = False
+        self.sampling = False
+        self.samplers: list[QPointF] = []    # the frame's own list (Photo.samplers), changed in place
+        self._sampler_grab: int | None = None
+        self._px_key = None                  # the shown picture as an array: histogram, clipping, samplers
+        self._px: np.ndarray | None = None
+        self._clip_key = None
+        self._clip_img: QImage | None = None
+        self._view_pix: dict = {}            # (pixmap cache key, band) -> its colour mask (the preview's and the zoom's)
+        self._view_busy: set = set()
+        self._view_ready.connect(self._on_view_ready)
+        self._mask_base: tuple | None = None # (picture key, pro.MaskBase): what every band's mask of the preview shares
+
+    LOUPE_R = 100                            # the loupe's radius on screen
+
+    # ----- Pro toolbar ------------------------------------------------------------
+    def pixels(self) -> np.ndarray | None:
+        """The picture on screen as an RGB array (the preview, not the zoom's full resolution)."""
+        if self.source is None:
+            return None
+        key = self.source.cacheKey()
+        if key != self._px_key:
+            self._px, self._px_key = pro.pixels(self.source), key
+        return self._px
+
+    def _clipping_image(self) -> QImage | None:
+        px = self.pixels()
+        if px is None:
+            return None
+        if self._clip_key != self._px_key:
+            self._clip_img, self._clip_key = pro.clipping_overlay(px), self._px_key
+        return self._clip_img
+
+    def shown(self, pix: QPixmap | None) -> QPixmap | None:
+        """What to draw for `pix`: itself, or its colour mask while Colour mask is on. A full-resolution
+        mask is worked out off the UI thread; the preview's stands in until it is ready."""
+        band = self.mask_band
+        if pix is None or band is None or not (self.pro and self.mask):
+            return pix
+        key = (pix.cacheKey(), band)
+        if key in self._view_pix:
+            return self._view_pix[key]
+        if pix is self.source:                   # the preview: its bands share one MaskBase, so hovering is quick
+            self.pixels()
+            if self._mask_base is None or self._mask_base[0] != self._px_key:
+                self._mask_base = (self._px_key, pro.MaskBase(self._px))
+            self._keep_view(key, QPixmap.fromImage(pro.rgb_image(self._mask_base[1].mask(band))))
+            return self._view_pix[key]
+        if key not in self._view_busy:
+            self._view_busy.add(key)
+            img = pix.toImage()                  # a QPixmap must stay on the UI thread; a QImage may leave it
+            QThreadPool.globalInstance().start(Job(lambda: pro.rgb_image(pro.colour_mask(pro.image_rgb(img), band)),
+                                                   lambda r: self._view_ready.emit(key, r)))
+        return self.shown(self.source) if pix is not self.source else pix
+
+    def _keep_view(self, key, pix: QPixmap):
+        live = {k.cacheKey() for k in (self.source, self.hires) if k is not None}
+        self._view_pix = {k: v for k, v in self._view_pix.items() if k[0] in live}
+        self._view_pix[key] = pix
+
+    def _on_view_ready(self, key, img):
+        self._view_busy.discard(key)
+        if isinstance(img, QImage) and self.hires is not None and self.hires.cacheKey() == key[0]:
+            self._keep_view(key, QPixmap.fromImage(img))
+            self.refresh()
+
+    def mask_active(self) -> bool:
+        """The pointer picks the colour the mask shows: the tool is on and no other tool has the mouse."""
+        return self.pro and self.mask and self.source is not None and not (
+            self.crop_mode or self.picking or self.heal_mode or self.area_mode)
+
+    def _mask_follow(self, pos: QPointF):
+        """Show the band of the colour under the pointer; on a grey the last band stays."""
+        px = self.pixels()
+        if px is None or not self.view_rect().contains(pos):
+            return
+        n = self._norm(pos)
+        band = pro.band_at(px, n.x(), n.y())
+        if band is not None and band != self.mask_band:
+            self.mask_band = band
+            self.refresh()
+
+    def _paint_mask_badge(self, p: QPainter):
+        if self.mask_band is None:
+            return
+        name, colour = HSL_BANDS[self.mask_band]
+        f = QFont()
+        f.setPixelSize(11)
+        p.save()
+        p.setFont(f)
+        text = f"{name}   ·   click to choose it in the Colour mixer"
+        w = p.fontMetrics().horizontalAdvance(text) + 36
+        box = QRectF(10, 10, w, 24)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 175))
+        p.drawRoundedRect(box, 5, 5)
+        p.setBrush(QColor(colour))
+        p.drawEllipse(QPointF(box.left() + 14, box.center().y()), 5, 5)
+        p.setPen(QColor(COLORS["text"]))
+        p.drawText(box.adjusted(26, 0, -10, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
+        p.restore()
+
+    def sampling_active(self) -> bool:
+        """Clicks place colour samplers: the tool is on and no other tool has the mouse."""
+        return self.pro and self.sampling and self.source is not None and not (
+            self.crop_mode or self.picking or self.heal_mode or self.area_mode)
+
+    def loupe_shown(self) -> bool:
+        return self.pro and self.loupe and self.source is not None and self.zoom <= 1.0 and not (
+            self.crop_mode or self.picking or self.heal_mode or self.area_mode)
+
+    def _sampler_at(self, pos: QPointF) -> int | None:
+        r = self.view_rect()
+        for i, q in enumerate(self.samplers):
+            c = QPointF(r.x() + q.x() * r.width(), r.y() + q.y() * r.height())
+            if abs(c.x() - pos.x()) <= 9 and abs(c.y() - pos.y()) <= 9:
+                return i
+        return None
+
+    def _sampler_off(self, pos: QPointF) -> bool:
+        """A sampler dragged this far off the picture is removed when let go."""
+        return not self.view_rect().adjusted(-12, -12, 12, 12).contains(pos)
+
+    def _paint_pro(self, p: QPainter, r: QRectF):
+        if not self.pro:
+            return
+        if self.clipping:
+            img = self._clipping_image()
+            if img is not None:
+                p.drawImage(r, img)
+        if self.sampling:
+            px = self.pixels()
+            for i, q in enumerate(self.samplers):
+                at = QPointF(r.x() + q.x() * r.width(), r.y() + q.y() * r.height())
+                gone = self._sampler_grab == i and self._mouse is not None and self._sampler_off(self._mouse)
+                pro.paint_sampler(p, at, i, pro.sample(px, q.x(), q.y()) if px is not None else None, faded=gone)
+        if self.mask and self.source is not None:
+            self._paint_mask_badge(p)
+        if self.loupe_shown() and self._mouse is not None and r.contains(self._mouse):
+            self._paint_loupe(p, r)
+
+    def _paint_loupe(self, p: QPainter, r: QRectF):
+        """A round window at 100% (one scan pixel per screen pixel) around the pointer."""
+        pix = self.shown(self.hires or self.source)
+        m, rad = self._mouse, float(self.LOUPE_R)
+        k = self.zoom_100 or 3.0                         # magnification over the fitted view
+        nx, ny = (m.x() - r.x()) / r.width(), (m.y() - r.y()) / r.height()
+        sw, sh = 2 * rad / (r.width() * k) * pix.width(), 2 * rad / (r.height() * k) * pix.height()
+        src = QRectF(nx * pix.width() - sw / 2, ny * pix.height() - sh / 2, sw, sh)
+        disc = QRectF(m.x() - rad, m.y() - rad, 2 * rad, 2 * rad)
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, self.hires is None)
+        clip = QPainterPath()
+        clip.addEllipse(disc)
+        p.setClipPath(clip)
+        p.fillRect(disc, QColor(COLORS["bg"]))
+        p.drawPixmap(disc, pix, src)
+        if self.hires is None and self.loading:
+            f = QFont()
+            f.setPixelSize(11)
+            p.setFont(f)
+            band = QRectF(disc.left(), disc.bottom() - 34, disc.width(), 20)
+            p.fillRect(band, QColor(0, 0, 0, 150))
+            p.setPen(QColor(COLORS["text"]))
+            p.drawText(band, Qt.AlignCenter, "Loading detail…")
+        p.setClipping(False)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 150), 3))
+        p.drawEllipse(disc)
+        p.setPen(QPen(QColor(255, 255, 255, 220), 1.3))
+        p.drawEllipse(disc)
+        p.setPen(QPen(QColor(255, 255, 255, 200), 1))
+        p.drawLine(QPointF(m.x() - 5, m.y()), QPointF(m.x() + 5, m.y()))
+        p.drawLine(QPointF(m.x(), m.y() - 5), QPointF(m.x(), m.y() + 5))
+        p.restore()
 
     def glide_from(self, rect: QRectF):
         """Move the picture smoothly from `rect` (in this widget's coordinates now) to where it belongs."""
@@ -2474,6 +2756,7 @@ class PreviewLabel(QLabel):
                 self.glide_from(self._old_rect)
             self._fade.stop()
             self._fade.start()
+        self.pixels_changed.emit()
         self.refresh()
 
     def _refit_crop(self):
@@ -2589,7 +2872,13 @@ class PreviewLabel(QLabel):
 
     def _update_cursor(self):
         if self._plain():
-            self.setCursor(Qt.OpenHandCursor if self.zoom > 1.0 else Qt.ArrowCursor)
+            over = self._mouse is not None and self.view_rect().contains(self._mouse)
+            if over and self.loupe_shown():
+                self.setCursor(Qt.BlankCursor)           # the loupe draws its own cross
+            elif over and (self.sampling_active() or self.mask_active()):
+                self.setCursor(Qt.CrossCursor)
+            else:
+                self.setCursor(Qt.OpenHandCursor if self.zoom > 1.0 else Qt.ArrowCursor)
 
     def event(self, e):
         if e.type() == QEvent.NativeGesture and e.gestureType() == Qt.ZoomNativeGesture and self.source:
@@ -2646,10 +2935,10 @@ class PreviewLabel(QLabel):
             p.rotate(-self.angle)            # positive angle = counter-clockwise, like NegPy
             p.scale(zoom, zoom)
             p.translate(-r.center())
-            p.drawPixmap(r.toRect(), self.source)
+            p.drawPixmap(r.toRect(), self.shown(self.source))
             p.restore()
         else:
-            p.drawPixmap(r.toRect(), self.fit_hires or self.source)
+            p.drawPixmap(r.toRect(), self.shown(self.fit_hires or self.source))
         if self._old is not None and self._fade.state() == QVariantAnimation.Running and self.zoom <= 1.0:
             p.setOpacity(1.0 - float(self._fade.currentValue()))   # the last view, fading out over the new
             p.drawPixmap(self._old_rect.toRect(), self._old)
@@ -2661,6 +2950,7 @@ class PreviewLabel(QLabel):
                 y = r.top() + r.height() * i / 8
                 p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
                 p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+        self._paint_pro(p, r)
         if self.crop_mode and self.crop:
             c = self._crop_px()
             shade = QColor(0, 0, 0, 165)          # darken everything outside the crop
@@ -2885,6 +3175,29 @@ class PreviewLabel(QLabel):
         return QPointF(x, y)
 
     def mousePressEvent(self, e):
+        if self.mask_active() and e.button() == Qt.LeftButton and self.view_rect().contains(e.position()):
+            self._mask_follow(e.position())
+            if self.mask_band is not None:
+                self.band_clicked.emit(self.mask_band)
+            return
+        if self.sampling_active() and e.button() in (Qt.LeftButton, Qt.RightButton):
+            i = self._sampler_at(e.position())
+            if e.button() == Qt.RightButton:
+                if i is not None:
+                    del self.samplers[i]
+                    self.refresh()
+                return
+            if i is None and self.view_rect().contains(e.position()):
+                if len(self.samplers) >= pro.MAX_SAMPLERS:
+                    self.samplers_full.emit()
+                    return
+                self.samplers.append(self._norm(e.position()))
+                i = len(self.samplers) - 1
+            if i is not None:
+                self._sampler_grab, self._mouse = i, e.position()
+                self.setCursor(Qt.ClosedHandCursor)
+                self.refresh()
+                return
         if self.heal_mode and self.source and self.view_rect().contains(e.position()):
             self.heal_clicked.emit(self._norm(e.position()))
             return
@@ -2907,6 +3220,17 @@ class PreviewLabel(QLabel):
                 self.setCursor(Qt.ClosedHandCursor)
 
     def mouseMoveEvent(self, e):
+        if self._sampler_grab is not None:
+            self._mouse = e.position()
+            self.samplers[self._sampler_grab] = self._norm(e.position())
+            self.refresh()
+            return
+        if self.loupe_shown() or self.sampling_active() or self.mask_active():
+            self._mouse = e.position()
+            self._update_cursor()
+            if self.mask_active():
+                self._mask_follow(e.position())
+            self.refresh()
         if self._press is not None and e.buttons() & Qt.LeftButton:
             d = e.position() - self._press
             if self._panned or abs(d.x()) + abs(d.y()) > 4:
@@ -2933,6 +3257,13 @@ class PreviewLabel(QLabel):
                                else Qt.OpenHandCursor if g == "move" else Qt.ArrowCursor)
 
     def mouseReleaseEvent(self, e):
+        if self._sampler_grab is not None:
+            i, self._sampler_grab = self._sampler_grab, None
+            if self._sampler_off(e.position()):
+                del self.samplers[i]
+            self._update_cursor()
+            self.refresh()
+            return
         if self._lasso is not None:
             shape, self._lasso = self._lasso, None
             box = QPolygonF(shape).boundingRect()
@@ -3534,6 +3865,7 @@ class MainWindow(QMainWindow):
         self.toolbar.setVisible(loaded and not exif and not cropping)
         self.toolbar_crop.setVisible(loaded and not exif and cropping)
         self.toolbar_exif.setVisible(loaded and exif)
+        self._set_pro_shown(pref("pro") and loaded and not exif and not cropping)
 
     def _typing(self) -> bool:
         """True while a text field or list (e.g. film stock search) has the keyboard."""
@@ -3658,6 +3990,7 @@ class MainWindow(QMainWindow):
             self.left.setVisible(False)
             self.toolbar.setVisible(False)
             self.toolbar_exif.setVisible(False)
+            self._set_pro_shown(False)
             self.showFullScreen()
         else:
             self._update_toolbars()
@@ -3834,7 +4167,36 @@ class MainWindow(QMainWindow):
                           self.original_btn, reset_btn)
         tb.addWidget(tool_plate([[copy_btn, self.paste_btn, sync_split],
                                  [self.heal_btn, self.area_btn], [self.original_btn], [reset_btn]]))
+        # Pro toolbar (a switch in Settings): a strip above the photo, styled and hidden like the toolbar under it
+        self.pro_bar = QWidget()
+        pb = FlowLayout(self.pro_bar, spacing=6)
+        self.pro_btns: dict[str, QPushButton] = {}
+        for name, text, draw, tip in (
+                ("clipping", "Clipping", _icon_clipping, "Clipping: clipped highlights show in red, clipped shadows in blue"),
+                ("sampling", "Samplers", _icon_sampler,
+                 "Colour samplers: click the photo to place up to four; drag one off the photo or right-click it to remove it"),
+                ("loupe", "Loupe", _icon_loupe, "Loupe: the photo at 100% around the pointer"),
+                ("mask", "Colour", _icon_mask,
+                 "Colour mask: point at a colour to see where it is in the photo; a click chooses it in the Colour mixer")):
+            b = button(text, lambda n=name: self.toggle_pro_tool(n), "tool")
+            b.setIcon(line_icon(draw))
+            b.setIconSize(QSize(14, 14))
+            b.setToolTip(tip)
+            self.pro_btns[name] = b
+        self.histogram = pro.Histogram(COLORS)
+        self.histogram.setToolTip("Histogram of the photo: the arrows light up when shadows or highlights clip; click one to see where")
+        # the tools on two plates the toolbar's size; the histogram between them, taller, on its own
+        pb.addWidget(tool_plate([[self.pro_btns["clipping"], self.pro_btns["sampling"]]]))
+        pb.addWidget(self.histogram)
+        pb.addWidget(tool_plate([[self.pro_btns["loupe"], self.pro_btns["mask"]]]))
+        self.pro_bar.setVisible(False)
+        self.preview.pixels_changed.connect(self._update_histogram)
+        self.preview.band_clicked.connect(self._mask_band_clicked)
+        self.histogram.clip_clicked.connect(lambda: self.toggle_pro_tool("clipping"))
+        self.preview.samplers_full.connect(
+            lambda: self.toast.show_text(f"{pro.MAX_SAMPLERS} samplers at most: drag one off the photo to remove it"))
         center = QVBoxLayout()
+        center.addWidget(self.pro_bar)
         center.addWidget(self.stack, 1)
         center.addWidget(self.toolbar)
         self.toolbar.setVisible(False)
@@ -4237,14 +4599,9 @@ class MainWindow(QMainWindow):
             return a
 
         def switch(key: str, on_change=None) -> QPushButton:
-            b = button("", None, "toggle")
-            b.setCheckable(True)
-            b.setChecked(pref(key))
-            b.setText("On" if b.isChecked() else "Off")
-            b.setMinimumWidth(56)
+            b = Switch(pref(key))
 
             def flip(on: bool):
-                b.setText("On" if on else "Off")
                 set_pref(key, on)
                 if on_change:
                     on_change(on)
@@ -4289,6 +4646,9 @@ class MainWindow(QMainWindow):
         lay = section("While working")
         self.pref_warnings = switch("scan_warnings", lambda _on: self.update_nav())
         row(lay, "Scan warnings", "Say so next to the file name when a scan is very dark or blown out.", self.pref_warnings)
+        self.pref_pro = switch("pro", self._pro_changed)
+        row(lay, "Pro toolbar", "A strip above the photo: histogram, clipping, colour samplers, loupe and colour mask.",
+            self.pref_pro)
         def gpu(on: bool):
             engine.USE_GPU = on
             self.request_preview()
@@ -5443,6 +5803,9 @@ class MainWindow(QMainWindow):
         if self.photos[row] is not self.current:
             self._leave_frame()
         self.current = self.photos[row]
+        self.preview.samplers = self.current.samplers
+        if self._hires_key != self._settings_key(self.current):
+            self.preview.hires = None                     # another frame's detail: never in this one's loupe
         self.preview.reset_zoom()                         # a new frame starts at fit
         if self._strip_guard.pressed:                     # a click: centred once the mouse is released
             self._strip_guard.center_on_release = True
@@ -5562,6 +5925,7 @@ class MainWindow(QMainWindow):
             s.set_value(getattr(st, key))
         self.sliders["color_noise"].setVisible(not st.grayscale)    # B&W has no colour noise to remove
         self.mixer.setVisible(not st.grayscale)                     # nor colours to mix
+        self._mask_for(st)
         self._fill_paper_box(st)
         self.wb_box.setVisible(not st.grayscale)                    # nor a white balance to set
         if self.bw_joke.isHidden() != (not st.grayscale):
@@ -5650,6 +6014,9 @@ class MainWindow(QMainWindow):
     def _hsl_band_chosen(self, i: int, load: bool = True):
         """A colour of the mixer chosen: its three sliders show its values; Hue fades to its neighbours."""
         self._hsl_band = i
+        if getattr(self, "preview", None) is not None and self.preview.mask:
+            self.preview.mask_band = i
+            self.preview.refresh()
         for k, d in enumerate(self.hsl_dots):
             d.setChecked(k == i)
         for key, colours in hsl_gradients(i).items():
@@ -5732,9 +6099,12 @@ class MainWindow(QMainWindow):
         chosen = self._sync_keys()
 
         def save():
-            set_pref("sync", json.dumps([k for k, cb in boxes.items() if cb.isChecked()]))
+            hidden = [k for k in chosen if k not in boxes]          # kept while their option is not offered
+            set_pref("sync", json.dumps(hidden + [k for k, cb in boxes.items() if cb.isChecked()]))
         boxes = {}
         for key, (label, _fields) in SYNC_GROUPS.items():
+            if key == "samplers" and not pref("pro"):
+                continue
             cb = QCheckBox(label)
             cb.setChecked(key in chosen)
             cb.toggled.connect(lambda _on: save())
@@ -5758,7 +6128,8 @@ class MainWindow(QMainWindow):
             return
         keys = self._sync_keys()
         fields = [f for k in keys for f in SYNC_GROUPS[k][1]]
-        if not fields:
+        samplers = "samplers" in keys and pref("pro")
+        if not fields and not samplers:
             self.statusBar().showMessage("Nothing to sync: tick something in Sync's options (the arrow beside Sync).", 5000)
             return
         if self._history_timer.isActive():        # this frame's edit in progress counts
@@ -5768,6 +6139,10 @@ class MainWindow(QMainWindow):
         others = [ph for ph in g.photos if ph is not p and not ph.failed]
         before, steps = self._seq_now, {}
         for ph in others:
+            if samplers:
+                ph.samplers[:] = [QPointF(q) for q in p.samplers]
+            if not fields:
+                continue
             st = ph.settings
             for f in fields:
                 setattr(st, f, getattr(src, f))
@@ -5808,6 +6183,7 @@ class MainWindow(QMainWindow):
         if not sharp or self.preview_busy or self.preview_pending:
             self.request_preview()                # the edits came to rest: their sharp render
         self._check_sharp_fit()                   # full view: and its full-resolution picture
+        self._check_loupe_detail()                # the loupe: the same
         self._flush_thumbs()
 
     def _flush_thumbs(self):
@@ -6384,6 +6760,78 @@ class MainWindow(QMainWindow):
             pv.border = frac
             pv.update()
 
+    # ----- Pro toolbar -----------------------------------------------------
+    PRO_TOOLS = ("clipping", "sampling", "loupe", "mask")
+
+    def _set_pro_shown(self, on: bool):
+        """The Pro strip follows the toolbar under the photo; its tools draw only while it shows."""
+        self.pro_bar.setVisible(on)
+        pv = self.preview
+        if pv.pro != on:
+            pv.pro = on
+            pv._update_cursor()
+            pv.refresh()
+        if on:
+            self._update_histogram()
+            self._check_loupe_detail()
+
+    def _update_histogram(self):
+        if self.pro_bar.isVisible() or self.preview.pro:
+            self.histogram.set_pixels(self.preview.pixels())
+
+    def toggle_pro_tool(self, name: str):
+        """One tool at a time: turning one on turns the one before off (samplers stay placed)."""
+        pv = self.preview
+        on = not getattr(pv, name)
+        for n in self.PRO_TOOLS:
+            setattr(pv, n, on and n == name)
+            self._mark(self.pro_btns[n], on and n == name)
+        if pv.mask:
+            pv.mask_band = self._hsl_band              # starts on the mixer's colour; the pointer moves it
+        self._check_loupe_detail() if pv.loupe else self._release_detail()
+        pv._update_cursor()
+        pv.refresh()
+
+    def _mask_for(self, st: engine.Settings):
+        """A black-and-white photo has no colours to mask: Colour grays out, and goes off if it was on."""
+        b = self.pro_btns.get("mask") if hasattr(self, "pro_btns") else None
+        if b is None:
+            return
+        b.setEnabled(not st.grayscale)
+        if st.grayscale and self.preview.mask:
+            self.toggle_pro_tool("mask")
+
+    def _mask_band_clicked(self, band: int):
+        self._hsl_band_chosen(band)
+        self.statusBar().showMessage(f"{HSL_BANDS[band][0]} chosen in the Colour mixer.", 4000)
+
+    def _pro_changed(self, on: bool):
+        """The Pro toolbar switch in Settings: off puts every tool away (the samplers stay with their frames)."""
+        if not on:
+            for name in self.PRO_TOOLS:
+                setattr(self.preview, name, False)
+                self._mark(self.pro_btns[name], False)
+            self._release_detail()
+        self._update_toolbars()
+
+    def _loupe_wants_detail(self) -> bool:
+        return self.current is not None and self.preview.loupe_shown()
+
+    def _check_loupe_detail(self):
+        """The loupe shows the full-resolution render of this edit: ask for it when it is missing."""
+        if self._loupe_wants_detail():
+            self._update_zoom_100()
+            if self._hires_key != self._settings_key(self.current):
+                self._request_hires()
+
+    def _release_detail(self):
+        """Free the full-resolution render once nothing at fit needs it (the loupe went away)."""
+        pv = self.preview
+        if pv.zoom <= 1.0 and not self._fullscreen and not self._loupe_wants_detail() \
+                and (pv.hires is not None or self._hires_key is not None):
+            pv.hires, self._hires_key = None, None
+            self.zoom_pool.start(Job(engine.release_cache, lambda r: None))
+
     def toggle_original(self):
         """Original (and its key): the scan before conversion, for comparing; again to go back."""
         self._show_original = not self._show_original
@@ -6401,7 +6849,6 @@ class MainWindow(QMainWindow):
         if hasattr(self, "pref_border"):
             self.pref_border.blockSignals(True)
             self.pref_border.setChecked(on)
-            self.pref_border.setText("On" if on else "Off")
             self.pref_border.blockSignals(False)
         self._update_border()
         self.statusBar().showMessage(f"White border {'on' if on else 'off'}.", 2000)
@@ -6414,6 +6861,11 @@ class MainWindow(QMainWindow):
                 if self._hires_key == self._settings_key(self.current) if self.current else False:
                     pv.fit_hires = pv.hires
                 self._check_sharp_fit()
+                return
+            if self._loupe_wants_detail():                # the loupe keeps the full-resolution render
+                if self._hires_key != self._settings_key(self.current):
+                    pv.hires = None
+                self._check_loupe_detail()
                 return
             if pv.hires is not None or self._hires_key is not None:
                 pv.hires, self._hires_key = None, None
@@ -6436,8 +6888,9 @@ class MainWindow(QMainWindow):
     def on_hires(self, p: Photo, key, result):
         self._hires_busy = False
         pv = self.preview
-        if p is not self.current or (pv.zoom <= 1.0 and not self._sharp_fit_wanted()):
+        if p is not self.current or (pv.zoom <= 1.0 and not self._sharp_fit_wanted() and not self._loupe_wants_detail()):
             pv.loading = False
+            self._check_loupe_detail()                    # the loupe moved on to another frame meanwhile
             return
         if key != self._settings_key(p):                  # edited meanwhile: render again
             self._request_hires()
@@ -6446,7 +6899,7 @@ class MainWindow(QMainWindow):
         if not isinstance(result, str):
             was_100 = abs(pv.zoom - pv.zoom_100) < 0.02 if pv.zoom_100 else False
             pv.hires, self._hires_key = to_pixmap(result), key
-            pv.fit_hires = pv.hires if pv.zoom <= 1.0 else None
+            pv.fit_hires = pv.hires if pv.zoom <= 1.0 and self._sharp_fit_wanted() else None
             self._update_zoom_100()
             if was_100:                                   # stay at an exact 100% now that it is known
                 pv.zoom_at(pv.zoom_100)
@@ -7013,8 +7466,11 @@ class MainWindow(QMainWindow):
                     self.on_zoom(self.preview.zoom)
                 if self._hires_key != self._settings_key(p):
                     self.preview.fit_hires = None   # out of date: the new preview shows until it is redone
+                    if self.preview.zoom <= 1.0 and self._loupe_wants_detail():
+                        self.preview.hires = None   # the loupe too
                 if not self._request_draft.get(request_id, False):
                     self._check_sharp_fit()         # full view: the full-resolution picture of this edit
+                    self._check_loupe_detail()
         self._request_angle.pop(request_id, None)
         self._request_draft.pop(request_id, None)
         self._request_key.pop(request_id, None)

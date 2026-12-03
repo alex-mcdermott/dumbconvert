@@ -115,6 +115,26 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
 - **Roll details**: film stock, camera, lens, date shot (2024 / 2024-06 / 2024-06-21), location
   and push/pull, all written into exported files.
 
+## Pro toolbar
+
+**Settings ▸ Pro toolbar** adds a strip above the photo. It looks like the toolbar under the photo and hides with
+it: during cropping, on the Exif tab and in full view. None of its tools changes the picture or the export.
+
+- **Histogram**: the RGB histogram of the photo as shown, updated while you edit. The marks at its ends light up
+  when shadows (blue) or highlights (red) clip in any channel.
+- **Clipping**: paints the clipped highlights red and the clipped shadows blue on the photo.
+- **Samplers**: click the photo to place up to four colour samplers; each shows its R, G and B values, and they
+  update while you edit. Drag one to move it; drag it off the photo or right-click it to remove it. Samplers stay
+  with their frame; **Sync ▸ Colour samplers** sends them to the rest of the group.
+- **Loupe**: the photo at 100% around the pointer. It uses the full-resolution render, so it is sharp a moment
+  after a frame or an edit (the preview, enlarged, shows until then). It hides while healing and when zoomed in.
+- **Colour**: a colour mask. Point at a colour and everything outside its Colour mixer band turns grey, so you
+  see exactly what that band's sliders change (the mask weighs colours as the mixer does). It keeps the last colour
+  when the pointer leaves the photo; a click chooses that colour in the Colour mixer, and choosing one there shows
+  its mask.
+
+One tool is on at a time: turning one on turns the last one off. Samplers stay placed while another tool is on.
+
 ## Export formats
 
 **Export…** opens one dialog with every option: what to export (everything, this group, or the selected frames), format, size (full, long edge in pixels, or print size in cm at a dpi), colour space (sRGB, Display P3, Adobe RGB), a file-name pattern (`{name}`, `{roll}`, `{film}`, `{frame}`, `{camera}`), keep both or overwrite, one subfolder per roll, and Show in Finder (Explorer on Windows, the file manager on Linux). Every format gets the crop, rotation

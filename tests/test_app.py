@@ -7,11 +7,13 @@ import sys
 import time
 import unittest
 
+import numpy as np
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QCompleter, QLabel
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QCompleter, QLabel
 
 import support
+from simpleneg import pro
 from support import DUST, app, close, close_all, idle, pump, shown_picture, test_file, test_roll, window
 
 
@@ -1698,6 +1700,266 @@ class LightSettingTest(AppTestCase):
         win.set_light("white")
         self.assertEqual(win.light_tabs.current, 0)
         self.assertTrue(all(p.settings.light == "white" for p in win.photos))
+
+
+class ProToolsTest(AppTestCase):
+    """Pro toolbar (Settings): a strip above the photo with a histogram, clipping, colour samplers,
+    a loupe and a colour mask. It shows and hides like the toolbar under the photo."""
+
+    select = ExportScopeTest.select
+
+    def setUp(self):
+        app.set_pref("pro", True)
+        self.addCleanup(app.set_pref, "pro", False)
+        app.set_pref("sync", "")
+        self.addCleanup(app.set_pref, "sync", "")
+
+    def wait_for(self, cond, seconds=20.0):
+        end = time.time() + seconds
+        while time.time() < end and not cond():
+            pump(0.05)
+        return cond()
+
+    def at(self, nx, ny):
+        from PySide6.QtCore import QPointF
+        r = self.win.preview.view_rect()
+        return QPointF(r.x() + nx * r.width(), r.y() + ny * r.height())
+
+    def mouse(self, kind, pos, button=Qt.LeftButton):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QMouseEvent
+        pv = self.win.preview
+        t = {"press": QEvent.MouseButtonPress, "move": QEvent.MouseMove, "release": QEvent.MouseButtonRelease}[kind]
+        held = button if kind != "release" else Qt.NoButton
+        pv.event(QMouseEvent(t, pos, pv.mapToGlobal(pos.toPoint()), button if kind != "move" else Qt.NoButton,
+                             held, Qt.NoModifier))
+
+    def click(self, pos, button=Qt.LeftButton):
+        self.mouse("press", pos, button)
+        self.mouse("release", pos, button)
+        pump(0.05)
+
+    def test_the_strip_shows_only_with_the_switch_and_hides_like_the_toolbar(self):
+        app.set_pref("pro", False)
+        win = self.open_roll(2)
+        self.assertFalse(win.pro_bar.isVisible(), "the strip showed with the Pro toolbar off")
+        win.pref_pro.setChecked(True)                 # the switch in Settings
+        self.assertTrue(win.pro_bar.isVisible())
+        self.assertTrue(app.pref("pro"))
+        win.toggle_crop()                             # cropping: the toolbar swaps for the crop bar
+        pump()
+        self.assertFalse(win.pro_bar.isVisible(), "the strip stayed while cropping")
+        win.toggle_crop(apply=False)
+        pump()
+        self.assertTrue(win.pro_bar.isVisible())
+        win.set_tab(1)                                # the Exif tab
+        self.assertFalse(win.pro_bar.isVisible(), "the strip stayed on the Exif tab")
+        win.set_tab(0)
+        self.assertTrue(win.pro_bar.isVisible())
+        win.toggle_fullscreen()
+        pump(0.2)
+        self.assertFalse(win.pro_bar.isVisible(), "the strip stayed in full view")
+        self.assertFalse(win.preview.pro, "its tools could still draw in full view")
+        win.toggle_fullscreen()
+        pump(0.2)
+        self.assertTrue(win.pro_bar.isVisible())
+        win.pref_pro.setChecked(False)
+        self.assertFalse(win.pro_bar.isVisible())
+
+    def test_a_tool_comes_back_after_cropping_and_goes_with_the_switch(self):
+        win = self.open_frame()
+        win.toggle_pro_tool("clipping")
+        win.toggle_crop()
+        pump()
+        self.assertFalse(win.preview.pro, "clipping drew over the crop tool")
+        win.toggle_crop(apply=False)
+        pump()
+        self.assertTrue(win.preview.pro and win.preview.clipping, "clipping did not come back after cropping")
+        win.pref_pro.setChecked(False)
+        self.assertFalse(any(getattr(win.preview, n) for n in win.PRO_TOOLS), "a tool stayed on with the Pro toolbar off")
+        self.assertFalse(win.pro_btns["clipping"].property("on"))
+
+    def test_one_tool_at_a_time(self):
+        win = self.open_frame()
+        for name in win.PRO_TOOLS:
+            win.toggle_pro_tool(name)
+            on = [n for n in win.PRO_TOOLS if getattr(win.preview, n)]
+            lit = [n for n in win.PRO_TOOLS if win.pro_btns[n].property("on")]
+            self.assertEqual((on, lit), ([name], [name]), "two tools were on at once")
+        win.toggle_pro_tool("mask")                   # the one that is on: off again
+        self.assertFalse(any(getattr(win.preview, n) for n in win.PRO_TOOLS))
+
+    def test_the_histogram_follows_the_picture(self):
+        win = self.open_frame()
+        before = win.histogram.counts.copy()
+        self.assertEqual(before.sum(), 3 * win.preview.source.width() * win.preview.source.height())
+        win.nudge("density", 4)
+        idle(win)
+        self.assertFalse(np.array_equal(before, win.histogram.counts), "the histogram did not follow the edit")
+
+    def test_colour_mask_follows_the_pointer_and_chooses_the_mixer_band(self):
+        win = self.open_frame()
+        pv = win.preview
+        win._hsl_band_chosen(5)                       # Blue in the mixer
+        win.toggle_pro_tool("mask")
+        self.assertEqual(pv.mask_band, 5, "the mask did not start on the mixer's colour")
+        px = pv.pixels()
+        h, w = px.shape[:2]
+        sat = px.max(-1).astype(int) - px.min(-1).astype(int)
+        y, x = np.unravel_index(np.argmax(sat[h // 8:-h // 8, w // 8:-w // 8]), (h - 2 * (h // 8), w - 2 * (w // 8)))
+        nx, ny = (x + w // 8) / w, (y + h // 8) / h            # the most colourful spot of the picture
+        pos = self.at(nx, ny)
+        spot = pv._norm(pos)                          # the pixel the pointer lands on
+        band = pro.band_at(px, spot.x(), spot.y())
+        self.mouse("move", pos)
+        self.assertEqual(pv.mask_band, band, "the mask did not follow the pointer")
+        shown = pro.pixels(pv.shown(pv.source))
+        grey = np.abs(shown.astype(int) - shown.mean(-1, keepdims=True)).max(-1)
+        weight = pro.band_weight(px, band)
+        self.assertLess(int(np.percentile(grey[weight < 0.01], 99)), 3, "colours outside the band stayed coloured")
+        self.assertGreater(int(grey[weight > 0.9].mean()), 10, "the band itself lost its colour")
+        zoom = pv.zoom
+        self.click(pos)
+        self.assertEqual(win._hsl_band, band, "a click did not choose the colour in the mixer")
+        self.assertEqual(pv.zoom, zoom, "a click on a colour zoomed")
+        win._hsl_band_chosen((band + 3) % 8)          # a colour chosen in the mixer: the mask shows it
+        self.assertEqual(pv.mask_band, (band + 3) % 8)
+        win.toggle_pro_tool("mask")
+        self.assertIs(pv.shown(pv.source), pv.source, "the mask stayed on the photo")
+
+    def test_a_click_on_a_clipping_arrow_shows_clipping(self):
+        win = self.open_frame()
+        from PySide6.QtCore import QPoint
+        h = win.histogram
+        QTest.mouseClick(h, Qt.LeftButton, Qt.NoModifier, QPoint(4, h.height() // 2))
+        self.assertTrue(win.preview.clipping, "the left arrow did not show Clipping")
+        QTest.mouseClick(h, Qt.LeftButton, Qt.NoModifier, QPoint(h.width() - 4, h.height() // 2))
+        self.assertFalse(win.preview.clipping, "the right arrow did not hide it again")
+        QTest.mouseClick(h, Qt.LeftButton, Qt.NoModifier, QPoint(h.width() // 2, h.height() // 2))
+        self.assertFalse(win.preview.clipping, "a click on the curve itself showed Clipping")
+
+    def test_colour_mask_grays_out_on_a_black_and_white_photo(self):
+        win = self.open_frame()
+        win.toggle_pro_tool("mask")
+        st = win.current.settings
+        st.grayscale = True
+        self.addCleanup(setattr, st, "grayscale", False)
+        win.load_controls(st)
+        self.assertFalse(win.pro_btns["mask"].isEnabled(), "Colour stayed available on a B&W photo")
+        self.assertFalse(win.preview.mask, "the mask stayed on")
+        st.grayscale = False
+        win.load_controls(st)
+        self.assertTrue(win.pro_btns["mask"].isEnabled())
+
+    def test_colour_samplers_read_the_picture(self):
+        win = self.open_frame()
+        win.toggle_pro_tool("sampling")
+        for xy in ((0.3, 0.3), (0.5, 0.5), (0.7, 0.4), (0.4, 0.7)):
+            self.click(self.at(*xy))
+        self.assertEqual(len(win.current.samplers), 4)
+        self.click(self.at(0.6, 0.6))                 # a fifth: refused, with a notice
+        self.assertEqual(len(win.current.samplers), 4)
+        self.assertTrue(win.toast.isVisible())
+        px = shown_picture(win)
+        q = win.current.samplers[1]
+        self.assertEqual(pro.sample(px, q.x(), q.y()), pro.sample(win.preview.pixels(), q.x(), q.y()))
+        self.click(self.at(0.5, 0.5), Qt.RightButton) # right-click removes one
+        self.assertEqual(len(win.current.samplers), 3)
+        start, off = self.at(0.3, 0.3), self.at(0.3, -0.3)
+        self.mouse("press", start)
+        self.mouse("move", self.at(0.32, 0.33))
+        self.assertAlmostEqual(win.current.samplers[0].x(), 0.32, places=2)    # dragging moves it
+        self.mouse("move", off)
+        self.mouse("release", off)                    # let go off the photo: removed
+        self.assertEqual(len(win.current.samplers), 2)
+        win.toggle_pro_tool("sampling")
+        self.click(self.at(0.5, 0.5))                 # the tool off: a click zooms, places nothing
+        self.assertEqual(len(win.current.samplers), 2)
+
+    def test_samplers_stay_with_their_frame(self):
+        win = self.open_roll(2)
+        self.select([0])
+        win.toggle_pro_tool("sampling")
+        self.click(self.at(0.5, 0.5))
+        self.select([1])
+        self.assertEqual(win.preview.samplers, [], "the first frame's samplers showed on the second")
+        self.select([0])
+        self.assertEqual(len(win.preview.samplers), 1, "the frame lost its sampler")
+
+    def test_sync_sends_the_samplers_only_when_ticked(self):
+        win = self.open_roll(2)
+        self.select([0])
+        win.toggle_pro_tool("sampling")
+        self.click(self.at(0.4, 0.4))
+        win.sync_roll()                               # the default: the look, not the samplers
+        n = len(win.photos)                           # the shared test roll's size depends on the tests run before
+        self.assertEqual([len(p.samplers) for p in win.photos], [1] + [0] * (n - 1))
+        app.set_pref("sync", '["samplers"]')          # samplers alone: still something to sync
+        win.sync_roll()
+        self.assertEqual([len(p.samplers) for p in win.photos], [1] * n)
+        self.assertEqual(win.toast.text(), f"Synced to {n} photos")
+        win.photos[1].samplers[0].setX(0.9)
+        self.assertAlmostEqual(win.photos[0].samplers[0].x(), 0.4, places=2, msg="synced frames share one sampler")
+        app.set_pref("pro", False)                    # Pro toolbar off: not offered, and not sent
+        win.sync_gear.click()
+        pump()
+        texts = [c.text() for c in win._sync_pop.findChildren(QCheckBox)]
+        win._sync_pop.close()
+        self.assertNotIn("Colour samplers", texts)
+        app.set_pref("pro", True)
+        win.sync_gear.click()
+        pump()
+        boxes = {c.text(): c for c in win._sync_pop.findChildren(QCheckBox)}
+        self.assertTrue(boxes["Colour samplers"].isChecked())
+        boxes["Saturation"].setChecked(True)          # ticking another keeps the samplers' tick
+        win._sync_pop.close()
+        self.assertIn("samplers", win._sync_keys())
+
+    def test_the_loupe_shows_the_full_resolution_picture(self):
+        folder = support.TMP / "Loupe scans"
+        folder.mkdir(exist_ok=True)
+        path = support.negative(folder / "big.tif", size=(2400, 3600), dust=False)
+        self.win = win = window(1440, 900)
+        win.add_frames([path])
+        idle(win)
+        pv = win.preview
+        win.toggle_pro_tool("loupe")
+        self.assertTrue(self.wait_for(lambda: pv.hires is not None), "the loupe never got the full-resolution picture")
+        self.assertGreater(pv.hires.width(), pv.source.width() * 1.5)
+        pos = self.at(0.5, 0.5)
+        self.mouse("move", pos)
+        self.assertEqual(pv.cursor().shape(), Qt.BlankCursor)
+        pv.grab()                                     # paints the loupe
+        win.nudge("density", 3)                       # an edit: no stale detail in the loupe
+        idle(win)
+        self.assertTrue(self.wait_for(lambda: pv.hires is not None and win._hires_key == win._settings_key(win.current)),
+                        "the loupe kept the detail of the last edit")
+        win.toggle_heal()
+        self.assertFalse(pv.loupe_shown(), "the loupe showed while healing")
+        win.toggle_heal()
+        win.toggle_pro_tool("loupe")
+        self.assertIsNone(pv.hires, "the full-resolution picture stayed after the loupe went away")
+
+
+class SwitchTest(AppTestCase):
+    """Settings' on/off choices are iOS-style switches: a click flips them, and the knob follows a change made in code."""
+
+    def test_a_switch_flips_and_its_knob_follows(self):
+        sw = app.Switch(False)
+        sw.show()
+        QTest.mouseClick(sw, Qt.LeftButton)
+        self.assertTrue(sw.isChecked())
+        sw.blockSignals(True)                         # as the O key sets White border
+        sw.setChecked(False)
+        sw.blockSignals(False)
+        sw.grab()
+        self.assertEqual(sw._pos, 0.0, "the knob stayed on the On side")
+        sw.close()
+
+    def test_settings_use_switches(self):
+        self.win = window()
+        for b in (self.win.pref_pro, self.win.pref_border, self.win.pref_gpu, self.win.pref_warnings, self.win.pref_autocrop):
+            self.assertIsInstance(b, app.Switch)
 
 
 class LogTest(unittest.TestCase):
