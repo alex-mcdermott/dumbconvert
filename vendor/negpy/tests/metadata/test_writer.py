@@ -668,6 +668,51 @@ class TestExifAsciiTransliteration:
         assert "4x5" in comment and "?" not in comment
 
 
+class TestLightroomPresetFields:
+    """Artist, copyright, a finished caption, keywords and rating, as a Lightroom metadata preset writes them."""
+
+    CONFIG = MetadataConfig(
+        camera_make="Konica",
+        camera_model="Hexar RF",
+        lens_make="Voigtländer",
+        lens_model="Color-Skopar 35mm f/2.5",
+        focal_length_mm=80.0,
+        focal_length_35mm=50.0,
+        film="Kodak Gold 200",
+        format="645",
+        artist="A. Tester",
+        copyright="© A. Tester",
+        description_text="Konica Hexar RF | Voigtländer\n\nDeveloped in C41",
+        keywords=["Film", "645"],
+        rating=4,
+        location_name="Kyoto Station",
+        location_country_code="JP",
+    )
+
+    def test_exif_carries_them_as_ascii(self) -> None:
+        exif = piexif.load(embed_metadata(_jpeg_bytes(), self.CONFIG, None))
+        assert exif["0th"][piexif.ImageIFD.Artist] == b"A. Tester"
+        assert exif["0th"][piexif.ImageIFD.Copyright] == b"(c) A. Tester"
+        assert exif["0th"][piexif.ImageIFD.ImageDescription] == b"Konica Hexar RF | Voigtlander\n\nDeveloped in C41"
+        assert exif["Exif"][piexif.ExifIFD.LensMake] == b"Voigtlander"
+        assert exif["Exif"][piexif.ExifIFD.FocalLengthIn35mmFilm] == 50
+        assert piexif.ExifIFD.UserComment not in exif["Exif"], "the caption already says it"
+
+    def test_xmp_carries_them_in_utf8(self) -> None:
+        from negpy.features.metadata.payload import build_metadata_payload
+        from negpy.features.metadata.xmp import build_xmp_xml
+
+        xmp = build_xmp_xml(build_metadata_payload(self.CONFIG))
+        assert "<rdf:li>A. Tester</rdf:li>" in xmp
+        assert '<rdf:li xml:lang="x-default">© A. Tester</rdf:li>' in xmp
+        assert "Voigtländer\n\nDeveloped in C41</rdf:li>" in xmp
+        assert "<rdf:li>Film</rdf:li><rdf:li>645</rdf:li></rdf:Bag>" in xmp, "the keywords replace the film fields"
+        assert "<xmp:Rating>4</xmp:Rating>" in xmp
+        assert "<aux:Lens>Color-Skopar 35mm f/2.5</aux:Lens>" in xmp
+        assert "<Iptc4xmpCore:Location>Kyoto Station</Iptc4xmpCore:Location>" in xmp
+        assert "<Iptc4xmpCore:CountryCode>JP</Iptc4xmpCore:CountryCode>" in xmp
+
+
 class TestTiffSoftware:
     def test_negpy_is_named_as_the_writer(self) -> None:
         """tifffile stamps its own module name unless the caller passes one, so the

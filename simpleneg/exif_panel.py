@@ -3,7 +3,8 @@
 How it fits together:
   * FIELDS lists the Exif tab's fields; the keys are what engine.metadata_from_exif reads.
   * A frame's value comes from the frame itself if set there, otherwise from its roll
-    (the roll details on the left). MainWindow (app.py) resolves that and calls
+    (the roll details on the left), otherwise from what the other fields and the scan say
+    (engine.exif_auto: the make in "Konica Hexar RF", the focal length in a lens name...). MainWindow (app.py) resolves that and calls
     ExifPanel.show_values(); the panel displays, and reports edits through signals.
   * The field widgets are reused by the roll details:
       DateField      a date picker with a calendar (no invalid dates possible)
@@ -29,15 +30,36 @@ from . import engine
 FIELDS = [
     ("capture_date", "Date", "Date & place", ""),
     ("gps", "Location", "Date & place", "Search a place, or paste coordinates"),
+    ("location_city", "City", "Date & place", "Filled in by the place search"),
+    ("location_state", "Region", "Date & place", "e.g. England"),
+    ("location_country", "Country", "Date & place", "e.g. United Kingdom"),
     ("camera_model", "Camera", "Camera & lens", "e.g. Leica M6"),
+    ("camera_make", "Camera make", "Camera & lens", "e.g. Leica"),
     ("lens_model", "Lens", "Camera & lens", "e.g. Summicron-M 50mm f/2"),
+    ("lens_make", "Lens make", "Camera & lens", "e.g. Leica"),
+    ("focal_length", "Focal length", "Camera & lens", "e.g. 50 mm"),
+    ("aperture", "Aperture", "Camera & lens", "e.g. f/8"),
+    ("shutter", "Shutter", "Camera & lens", "e.g. 1/125, or 2s"),
     ("film_stock_id", "Stock", "Film", ""),
+    ("format", "Format", "Film", "e.g. 35mm"),
+    ("process", "Process", "Film", "e.g. C41"),
+    ("developer", "Lab", "Film", "Who developed it"),
+    ("scanner", "Scanned with", "Film", "The camera and lens"),
+    ("rating", "Rating", "Description", ""),
+    ("keywords", "Keywords", "Description", "Comma between them"),
+    ("notes", "Notes", "Description", "A caption for the photo"),
 ]
 KEYS = [f[0] for f in FIELDS]
 EXAMPLES = {f[0]: f[3] for f in FIELDS}
 MULTIPLE = "Multiple values"
 FROM_ROLL = "  ·  from roll"
+AUTO = "  ·  auto"                     # worked out from the other fields or the scan (engine.exif_auto)
 PRESET_KINDS = {"camera_model": "cameras", "lens_model": "lenses"}
+CHOICES = {"format": engine.FILM_FORMATS, "process": engine.FILM_PROCESSES}   # dropdowns you can also type into
+FRAME_ONLY = ("shutter", "rating")     # one frame's own: never a roll default
+# The picked place's parts: City, Region and Country show in the tab; the place's own name (a park,
+# a station) and its country code are kept with them and written into the file.
+PLACE_KEYS = ("location_city", "location_state", "location_country", "location_name", "location_code")
 PRESETS_KEY = "exif_presets_v2"     # {"cameras": ["Leica M6", ...], "lenses": [...]}
 
 MUTED, ACCENT = "#85858a", "#7350c8"
@@ -97,6 +119,33 @@ class ChevronCombo(QComboBox):
     def paintEvent(self, e):
         super().paintEvent(e)
         draw_chevron(self)
+
+
+def choice_combo(choices: list[str], committed) -> ChevronCombo:
+    """A dropdown of common values (format, process) that takes any other typed in too.
+    `committed(text)` after a pick, or when typing ends."""
+    c = ChevronCombo()
+    c.setEditable(True)
+    c.setInsertPolicy(QComboBox.NoInsert)
+    c.addItem("", "")
+    for v in choices:
+        c.addItem(v, v)
+    c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+    c.setMinimumContentsLength(6)
+    c.activated.connect(lambda i: committed(c.itemData(i) or ""))
+    c.lineEdit().editingFinished.connect(lambda: committed(c.currentText().strip()))
+    return c
+
+
+def show_choice(c: QComboBox, value: str, hint: str):
+    """Show a value in a choice_combo (one of its items, or typed text), with `hint` when empty."""
+    c.blockSignals(True)
+    i = c.findData(value) if value else 0
+    c.setCurrentIndex(max(i, 0))
+    if i < 0:
+        c.setEditText(value)
+    c.lineEdit().setPlaceholderText(hint)
+    c.blockSignals(False)
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +227,13 @@ SEARCH_URL = "https://photon.komoot.io/api/"
 
 
 _place_cache: dict[str, list] = {}      # query -> results, for this run of the app
+_place_parts: dict[str, dict] = {}      # a result's label -> its city, region, country, name and country code
+_TOWNS = {"city", "town", "village", "hamlet", "suburb", "municipality", "locality"}
+
+
+def place_parts(label: str) -> dict:
+    """The parts of a place the search found (PLACE_KEYS -> text; all "" for one it did not)."""
+    return {k: "" for k in PLACE_KEYS} | _place_parts.get(label, {})
 
 
 def search_places(query: str, limit: int = 8) -> list[tuple[str, str, float, float]]:
@@ -203,6 +259,12 @@ def search_places(query: str, limit: int = 8) -> list[tuple[str, str, float, flo
         if name and (name, where) not in seen:
             seen.add((name, where))
             out.append((name, where, float(lat), float(lon)))
+            city = p.get("city") or (name if p.get("osm_key") == "place" and p.get("osm_value") in _TOWNS else "")
+            state, country = p.get("state") or "", p.get("country") or ""
+            _place_parts[f"{name}, {where}" if where else name] = {
+                "location_city": city, "location_state": state, "location_country": country,
+                "location_name": "" if name in (city, state, country) else name,
+                "location_code": (p.get("countrycode") or "").upper()}
     if len(_place_cache) > 300:
         _place_cache.clear()
     _place_cache[key] = out[:limit]
@@ -505,7 +567,7 @@ class PresetField(QLineEdit):
 # The panel
 # ---------------------------------------------------------------------------
 class ExifPanel(QWidget):
-    """Date, location, camera, lens and film stock for the frames selected in the filmstrip."""
+    """Date and place, camera and lens, film and caption for the frames selected in the filmstrip."""
 
     edited = Signal(str, object)        # (field key, value; "" goes back to the roll's value)
     apply_fields = Signal(dict)         # several fields at once (a picked place)
@@ -574,6 +636,20 @@ class ExifPanel(QWidget):
             e = PresetField(PRESET_KINDS[key], example)
             e.committed.connect(lambda t, k=key: self._emit(k, t))
             return e
+        if key in CHOICES:
+            return choice_combo(CHOICES[key], lambda v, k=key: self._emit(k, v))
+        if key == "rating":
+            c = ChevronCombo()
+            c.addItem("No rating", "")
+            for n in range(1, 6):
+                c.addItem("★" * n, str(n))
+            c.activated.connect(lambda i, c=c: self._emit(key, c.itemData(i) or ""))
+            return c
+        if key != "film_stock_id":                        # plain text
+            e = QLineEdit()
+            e.setPlaceholderText(example)
+            e.editingFinished.connect(lambda e=e, k=key: self._emit(k, e.text().strip()))
+            return e
         c = ChevronCombo()                                # film stock
         c.setEditable(True)
         c.setInsertPolicy(QComboBox.NoInsert)
@@ -596,7 +672,7 @@ class ExifPanel(QWidget):
 
     def _emit_place(self, label: str, lat: float, lon: float):
         self._shown["gps"] = label
-        self.apply_fields.emit({"gps": f"{lat:.6f}, {lon:.6f}", "gps_label": label})
+        self.apply_fields.emit({"gps": f"{lat:.6f}, {lon:.6f}", "gps_label": label} | place_parts(label))
 
     def saved(self, keys, frames: int):
         """Feedback after an edit landed: the fields light up and a note says where it went."""
@@ -607,10 +683,22 @@ class ExifPanel(QWidget):
         self._note_timer.start()
 
     def show_values(self, info: str, values: dict):
-        """values: key -> (own value or "", the roll's value, all selected frames agree?)."""
+        """values: key -> (own value or "", the roll's value, all selected frames agree?[, auto value])."""
         self.info.setText(info)
         for key, w in self.widgets.items():
-            own, fallback, same = values.get(key, ("", "", True))
+            own, fallback, same, *auto = values.get(key, ("", "", True))
+            hint = MULTIPLE if not same else (f"{fallback}{FROM_ROLL}" if fallback else
+                                              f"{auto[0]}{AUTO}" if auto and auto[0] else EXAMPLES[key])
+            if key in CHOICES:
+                show_choice(w, str(own) if same else "", hint)
+                self._shown[key] = str(own) if same else ""
+                continue
+            if key == "rating":
+                w.blockSignals(True)
+                w.setCurrentIndex(max(w.findData(str(own)), 0) if same and own else 0)
+                w.blockSignals(False)
+                self._shown[key] = str(own) if same else ""
+                continue
             if isinstance(w, DateField):
                 if not same:
                     w.set_iso("", MULTIPLE)
@@ -622,7 +710,7 @@ class ExifPanel(QWidget):
                     w.set_value(str(own) if same else "")
                 else:
                     w.setText(str(own) if same else "")
-                w.setPlaceholderText(MULTIPLE if not same else (f"{fallback}{FROM_ROLL}" if fallback else EXAMPLES[key]))
+                w.setPlaceholderText(hint)
                 self._shown[key] = w.text().strip()
             else:
                 w.blockSignals(True)

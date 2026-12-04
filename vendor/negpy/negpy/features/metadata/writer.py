@@ -5,6 +5,7 @@ import io
 import logging
 import re
 import struct
+import unicodedata
 from fractions import Fraction
 from typing import Any, Optional
 
@@ -145,14 +146,29 @@ _ASCII_SUBSTITUTIONS = str.maketrans(
         "\u201d": '"',
         "\u2026": "...",
         "\u00a0": " ",
+        # letters that do not split into a base letter and an accent
+        "\u00df": "ss",
+        "\u00e6": "ae",
+        "\u00c6": "AE",
+        "\u0153": "oe",
+        "\u0152": "OE",
+        "\u00f8": "o",
+        "\u00d8": "O",
+        "\u0142": "l",
+        "\u0141": "L",
+        "\u0111": "d",
+        "\u0110": "D",
+        "\u00a9": "(c)",
     }
 )
 
 
 def _exif_ascii(text: str) -> bytes:
     """EXIF ASCII holds 7-bit only, so transliterate the punctuation NegPy and its
-    users write before the encoder turns it into '?'."""
-    return text.translate(_ASCII_SUBSTITUTIONS).encode("ascii", errors="replace")
+    users write before the encoder turns it into '?'. Accents drop off their letters
+    (Voigtl\u00e4nder: Voigtlander); the XMP copy keeps the UTF-8."""
+    text = unicodedata.normalize("NFKD", text.translate(_ASCII_SUBSTITUTIONS))
+    return "".join(c for c in text if not unicodedata.combining(c)).encode("ascii", errors="replace")
 
 
 def _build_custom_exif(payload: MetadataPayload) -> dict:
@@ -168,6 +184,10 @@ def _build_custom_exif(payload: MetadataPayload) -> dict:
         zeroth[piexif.ImageIFD.ImageDescription] = _exif_ascii(payload.film_stock)
 
     zeroth[piexif.ImageIFD.Software] = _exif_ascii(NEGPY_SOFTWARE)
+    if payload.artist:
+        zeroth[piexif.ImageIFD.Artist] = _exif_ascii(payload.artist)
+    if payload.copyright:
+        zeroth[piexif.ImageIFD.Copyright] = _exif_ascii(payload.copyright)
 
     if flags.camera:
         if payload.camera_make:
@@ -182,6 +202,8 @@ def _build_custom_exif(payload: MetadataPayload) -> dict:
             exif[piexif.ExifIFD.LensModel] = _exif_ascii(payload.lens_model)
         if payload.focal_length_mm is not None:
             exif[piexif.ExifIFD.FocalLength] = _rational_tuple(payload.focal_length_mm)
+        if payload.focal_length_35mm is not None and 0 < payload.focal_length_35mm < 65536:
+            exif[piexif.ExifIFD.FocalLengthIn35mmFilm] = round(payload.focal_length_35mm)
         if payload.max_aperture is not None:
             exif[piexif.ExifIFD.FNumber] = _rational_tuple(payload.max_aperture)
             # MaxApertureValue is an unsigned rational, so a lens faster than f/1.0 (negative
@@ -208,7 +230,7 @@ def _build_custom_exif(payload: MetadataPayload) -> dict:
     if payload.development_temperature:
         user_comment_parts["development_temperature"] = payload.development_temperature
 
-    if user_comment_parts:
+    if user_comment_parts and not payload.custom_description:
         lines = [f"{k.replace('_', ' ').title()}: {v}" for k, v in user_comment_parts.items()]
         uc_bytes = b"ASCII\x00\x00\x00" + _exif_ascii("\n".join(lines))
         exif[piexif.ExifIFD.UserComment] = uc_bytes

@@ -720,6 +720,28 @@ def preview_full(path: Path, st: Settings) -> np.ndarray:
 _exposures: dict = {}
 
 
+def read_scan_exif(path: Path) -> dict:
+    """The scan's own EXIF (piexif's dict, {} when there is none). A Fujifilm RAF is neither a TIFF
+    nor a JPEG; its EXIF is read from the JPEG preview it carries, whose place the RAF header gives."""
+    from negpy.infrastructure.loaders.helpers import read_exif_from_file
+
+    exif = read_exif_from_file(str(path))
+    if exif is None and path.suffix.lower() == ".raf":
+        try:
+            import struct
+
+            import piexif
+            with open(path, "rb") as fh:
+                head = fh.read(92)
+                if head.startswith(b"FUJIFILMCCD-RAW"):
+                    offset, length = struct.unpack(">II", head[84:92])
+                    fh.seek(offset)
+                    exif = piexif.load(fh.read(min(length, 1 << 20)))     # the EXIF sits at the JPEG's start
+        except Exception:
+            exif = None
+    return exif or {}
+
+
 def scan_exposure(path: Path) -> tuple[str, str, str]:
     """The scan's own exposure (the camera that photographed the negative): shutter, aperture, ISO,
     each "" when the file does not say (a manual lens has no aperture). Read once per file."""
@@ -728,9 +750,8 @@ def scan_exposure(path: Path) -> tuple[str, str, str]:
     shutter = aperture = iso = ""
     try:
         from negpy.features.metadata.exif_read import rational_to_float, rational_to_int
-        from negpy.infrastructure.loaders.helpers import read_exif_from_file
 
-        tags = (read_exif_from_file(str(path)) or {}).get("Exif", {}) or {}
+        tags = read_scan_exif(path).get("Exif", {}) or {}
         t = rational_to_float(tags.get(33434))                     # ExposureTime
         if t:
             shutter = f"1/{round(1 / t)}" if t < 0.5 else f"{t:g}s"
@@ -761,8 +782,7 @@ def scan_details(path: Path) -> dict:
     except OSError:
         pass
     try:
-        from negpy.infrastructure.loaders.helpers import read_exif_from_file
-        exif = read_exif_from_file(str(path)) or {}
+        exif = read_scan_exif(path)
         text = lambda v: (v.decode(errors="ignore") if isinstance(v, bytes) else str(v or "")).strip("\x00 ")  # noqa: E731
         make, model = text(exif.get("0th", {}).get(271)), text(exif.get("0th", {}).get(272))
         d["camera"] = model if make and model.lower().startswith(make.split()[0].lower()) else f"{make} {model}".strip()
@@ -1152,9 +1172,7 @@ def write_dng(out: Path, path: Path, st: Settings, metadata=None, mosaic: bool =
     linear = np.clip(img, 0, 1) ** _ADOBE_GAMMA                       # undo the transfer curve
 
     xyz_to_cam = np.linalg.inv(_ADOBE_TO_XYZ)                          # DNG ColorMatrix1: XYZ -> "camera" (here: linear Adobe RGB)
-    camera = (getattr(metadata, "camera_model", "") or "").strip() if metadata else ""
-    film = (getattr(metadata, "film", "") or "") if metadata else ""
-    _, xmp = _exif_xmp(metadata, path)
+    exif, xmp = _exif_xmp(metadata, path)
     white = 16383 if mosaic else 65535
 
     tags = [
@@ -1169,13 +1187,15 @@ def write_dng(out: Path, path: Path, st: Settings, metadata=None, mosaic: bool =
         (50940, "f", 4, (0.0, 0.0, 1.0, 1.0), True),   # ProfileToneCurve: straight line, no extra contrast
         (50941, "I", 1, 0, True),                      # ProfileEmbedPolicy: allow copying
     ]
-    make = (getattr(metadata, "camera_make", "") or "").strip() if metadata else ""
-    if make:
-        tags.append((271, "s", 0, make, True))        # Make
-    if camera:
-        tags.append((272, "s", 0, camera, True))      # Model: the camera that shot the film
-    if film:
-        tags.append((270, "s", 0, f"Film: {film}", True))  # ImageDescription
+    if exif:
+        import piexif
+
+        # Make, Model (the camera that shot the film), ImageDescription (the caption), Artist and
+        # Copyright belong in the main directory; NegPy's EXIF has them as ASCII already
+        zeroth = piexif.load(exif).get("0th", {})
+        for tag in (271, 272, 270, 315, 33432):
+            if zeroth.get(tag):
+                tags.append((tag, "s", 0, zeroth[tag].decode("ascii", "replace").strip("\x00 "), True))
     if xmp:
         tags.append((700, "B", len(xmp), xmp, True))   # XMP packet (film, roll, frame...)
 
@@ -1204,7 +1224,6 @@ def write_dng(out: Path, path: Path, st: Settings, metadata=None, mosaic: bool =
         tags.append((50717, "I", 3, (white,) * 3, True))   # WhiteLevel
         tifffile.imwrite(out, data, photometric=34892, planarconfig="contig", extratags=tags,  # 34892 = LinearRaw
                          compressionargs={"lossless": True, "bitspersample": 16}, **common)   # else tagged 12-bit
-    exif, _ = _exif_xmp(metadata, path)
     if exif:
         # date, lens and the rest of the EXIF go in an Exif IFD of their own, where the standard
         # puts them (tifffile can only write tags into the main one)
@@ -1574,23 +1593,232 @@ def parse_gps(text: str) -> tuple[float, float] | None:
     return lat, lon
 
 
-def metadata_from_exif(f: dict, roll_name: str = "", frame: int | None = None):
-    """NegPy MetadataConfig from a frame's EXIF fields (the keys of the Exif tab, plus the
-    roll's push/pull). Empty fields are left out."""
+# Film metadata, written the way Negative Lab Pro's Lightroom exports carry it: the film camera's
+# make and model, the lens, focal length, the box speed as ISO, and a caption of a few lines
+# (camera | lens | film, how it was digitized, how it was developed, what converted it).
+
+# Makers recognised at the start of a camera or lens name ("Konica Hexar RF" -> Konica, Hexar RF).
+# A first word that starts with one counts as the make too ("Mamiya-Sekor 80mm f/2.8").
+CAMERA_MAKERS = {
+    "agfa", "ansco", "argus", "bronica", "canon", "chinon", "contax", "cosina", "fed", "fuji", "fujica",
+    "fujifilm", "fujinon", "graflex", "hasselblad", "holga", "horseman", "ilford", "kiev", "kodak", "konica",
+    "kyocera", "leica", "linhof", "lomography", "mamiya", "minolta", "minox", "miranda", "nikon", "olympus",
+    "panasonic", "pentacon", "pentax", "polaroid", "praktica", "ricoh", "rollei", "rolleiflex", "rolleicord",
+    "rodenstock", "samyang", "schneider", "sigma", "sinar", "sony", "tamron", "tokina", "topcon", "voigtländer",
+    "voigtlander", "yashica", "zeiss", "zenit", "zorki", "ttartisan", "7artisans", "meyer",
+}
+CAMERA_MAKERS_2 = {"carl zeiss", "zeiss ikon", "konica minolta", "schneider kreuznach", "meyer optik", "meyer-optik görlitz"}
+
+# Formats offered in the Exif tab (any other can be typed), with their frame size in mm for the
+# 35mm-equivalent focal length Lightroom shows. "120" alone does not say which frame size.
+FILM_FORMATS = ["35mm", "Half frame", "120", "645", "6x6", "6x7", "6x9", "4x5", "8x10"]
+_FRAME_MM = {"35mm": (24, 36), "half frame": (18, 24), "645": (41.5, 56), "6x4.5": (41.5, 56), "6x6": (56, 56),
+             "6x7": (56, 69.5), "6x8": (56, 77), "6x9": (56, 84), "4x5": (96, 120), "8x10": (194, 245)}
+FILM_PROCESSES = ["C41", "ECN-2", "E6", "B&W"]
+
+
+def split_make(name: str, make: str = "") -> tuple[str, str]:
+    """A camera or lens name -> (make, model). With `make` given, it is taken off the front of the
+    name if the name starts with it. Without, the first word is the make only when it is a known
+    maker: "Konica Hexar RF" -> ("Konica", "Hexar RF"), "Hexar RF" -> ("", "Hexar RF")."""
+    name, make = (name or "").strip(), (make or "").strip()
+    if make:
+        rest = name[len(make):].strip() if name.lower().startswith(make.lower() + " ") else name
+        return make, rest or name
+    words = name.split()
+    if len(words) > 2 and " ".join(words[:2]).lower() in CAMERA_MAKERS_2:
+        return " ".join(words[:2]), " ".join(words[2:])
+    if len(words) > 1 and words[0].lower().split("-")[0] in CAMERA_MAKERS:
+        return words[0], " ".join(words[1:])
+    return "", name
+
+
+def _number(text: str) -> float | None:
+    import re
+    m = re.search(r"\d+(?:[.,]\d+)?", text or "")
+    return float(m.group().replace(",", ".")) if m else None
+
+
+def lens_focal_length(lens: str) -> str:
+    """The focal length a lens name gives ("Summicron 50mm f/2" -> "50 mm"), "" for a zoom or none."""
+    import re
+    m = re.search(r"(?<![\d.\-])(\d{1,4}(?:\.\d)?)\s*mm\b", lens or "", re.IGNORECASE)
+    return f"{float(m.group(1)):g} mm" if m else ""
+
+
+def format_from_name(*names: str) -> str:
+    """The film format a roll or file name states ("Kodak Portra 400 - 120 - Roll 1" -> "120")."""
+    import re
+    for name in names:
+        m = re.search(r"(?<![\w.])(35mm|half[ -]frame|120|220|645|6[x×]4\.5|6[x×][6789]|4[x×]5|8[x×]10)(?![\w.])",
+                      name or "", re.IGNORECASE)
+        if m:
+            found = m.group(1).lower().replace("×", "x").replace("-", " ")
+            return {"half frame": "Half frame", "6x4.5": "645", "220": "120"}.get(found, found)
+    return ""
+
+
+def focal_length_35mm(focal_mm: float | None, fmt: str) -> float | None:
+    """The 35mm-equivalent focal length, by the frame diagonal; None when the format's frame size is unknown."""
+    size = _FRAME_MM.get((fmt or "").strip().lower().replace("×", "x"))
+    if not focal_mm or not size:
+        return None
+    return round(focal_mm * 43.27 / (size[0] ** 2 + size[1] ** 2) ** 0.5)
+
+
+def process_for_stock(stock: dict | None) -> str:
+    """The development process a film stock is made for: B&W, ECN-2 for Kodak's cinema film, else C41.
+    CineStill sells its respools for C41."""
+    if not stock:
+        return ""
+    if "B&W" in stock.get("colorType", ""):
+        return "B&W"
+    if "Slide" in stock.get("colorType", ""):
+        return "E6"
+    name = stock.get("displayName", "").lower()
+    return "ECN-2" if ("vision3" in name or "eastman" in name) and "cinestill" not in name else "C41"
+
+
+def scanner_label(path: Path | None) -> str:
+    """The camera and lens that photographed the negative, from the scan's own EXIF:
+    "Fujifilm X-T5 with Sigma 50mm f/2.8 DG Macro"."""
+    if path is None:
+        return ""
+    d = scan_details(path)
+    camera, lens = d["camera"], d["lens"]
+    if camera.split() and camera.split()[0].isupper() and len(camera.split()[0]) > 2:    # FUJIFILM -> Fujifilm
+        first, _, rest = camera.partition(" ")
+        camera = f"{first.capitalize()} {rest}".strip()
+    import re
+    if re.fullmatch(r"[\d.]+\s*mm", lens or ""):          # a bare focal length is no lens name (Lightroom's DNGs)
+        lens = ""
+    return f"{camera} with {lens}" if camera and lens else camera or lens
+
+
+def normalize_shutter(text: str) -> str | None:
+    """A shutter speed typed any common way -> "1/125" or "2s"; "" stays "", None when not understood.
+    A bare whole number from 2 up is read as a light meter shows it: 125 is 1/125."""
+    import re
+    t = (text or "").strip().lower().replace(" ", "").replace("sec", "s").replace('"', "s").replace("″", "s")
+    if not t:
+        return ""
+    m = re.fullmatch(r"1/(\d+(?:\.\d+)?)s?", t)
+    if m and 0 < float(m.group(1)) <= 16000:
+        return f"1/{float(m.group(1)):g}"
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(s?)", t)
+    if m:
+        v = float(m.group(1))
+        if not m.group(2) and v >= 2 and v == int(v):
+            return f"1/{int(v)}" if v <= 16000 else None
+        return f"{v:g}s" if 0 < v <= 3600 else None
+    return None
+
+
+def normalize_aperture(text: str) -> str | None:
+    """An aperture typed any common way ("8", "f8", "F/2.8", "ƒ2,8") -> "f/8"; "" stays "", None when not understood."""
+    import re
+    t = (text or "").strip().lower().replace("ƒ", "f").replace(" ", "")
+    if not t:
+        return ""
+    m = re.fullmatch(r"(?:f/?)?(\d+(?:[.,]\d+)?)", t)
+    v = float(m.group(1).replace(",", ".")) if m else 0
+    return f"f/{v:g}" if 0.5 <= v <= 256 else None
+
+
+def normalize_focal_length(text: str) -> str | None:
+    """A focal length ("50", "50mm") -> "50 mm"; "" stays "", None when not understood."""
+    import re
+    t = (text or "").strip().lower().replace(" ", "")
+    if not t:
+        return ""
+    m = re.fullmatch(r"(\d+(?:[.,]\d+)?)(?:mm)?", t)
+    v = float(m.group(1).replace(",", ".")) if m else 0
+    return f"{v:g} mm" if 1 <= v <= 5000 else None
+
+
+def exif_auto(f: dict, roll_name: str = "", path: Path | None = None) -> dict:
+    """The values a frame gets when its field and its roll's are empty, worked out from the other
+    fields, the roll or file name and the scan: makes, focal length, format, process, scanner."""
+    text = lambda k: str(f.get(k) or "").strip()    # noqa: E731
+    stock = stock_by_id(text("film_stock_id")) if text("film_stock_id") else None
+    return {"camera_make": split_make(text("camera_model"))[0], "lens_make": split_make(text("lens_model"))[0],
+            "focal_length": lens_focal_length(text("lens_model")),
+            "format": format_from_name(roll_name, path.stem if path else "") or (stock or {}).get("format", ""),
+            "process": process_for_stock(stock), "scanner": scanner_label(path)}
+
+
+def _stock_name(stock: dict) -> str:
+    """The film's name without the catalogue's notes in brackets ("(formerly Portra 400)")."""
+    import re
+    return re.sub(r"\s*\([^)]*\)", "", stock.get("displayName", "")).strip()
+
+
+def metadata_from_exif(f: dict, roll_name: str = "", frame: int | None = None, path: Path | None = None):
+    """NegPy MetadataConfig from a frame's EXIF fields: the keys of the Exif tab, plus the roll's
+    push/pull, the place's parts (location_*), and the Settings that go into every file (artist,
+    copyright, scan_light, scan_holder, look). Empty fields are left out; exif_auto fills the gaps."""
+    import re
+
     from negpy.features.metadata.models import MetadataConfig
 
-    text = lambda k: str(f.get(k) or "").strip()
-    kw = dict(camera_make=text("camera_make"), camera_model=text("camera_model"),
-              lens_make=text("lens_make"), lens_model=text("lens_model"),
-              capture_date=text("capture_date"), location_city=text("location_city"),
+    from . import __version__
+
+    text = lambda k: str(f.get(k) or "").strip()    # noqa: E731
+    auto = exif_auto(f, roll_name, path)
+    value = lambda k: text(k) or auto.get(k, "")     # noqa: E731
+    stock = stock_by_id(text("film_stock_id")) if text("film_stock_id") else None
+    cam_make, cam_model = split_make(text("camera_model"), text("camera_make"))
+    lens_make, lens_model = split_make(text("lens_model"), text("lens_make"))
+    focal = _number(value("focal_length"))
+    fmt = value("format")
+    push = int(f.get("push_pull") or 0)
+    shutter = normalize_shutter(text("shutter"))
+    exposure = " ".join(x for x in ((shutter + ("" if shutter.endswith("s") else "s")) if shutter else "",
+                                    normalize_aperture(text("aperture")) or "") if x)
+    rating = text("rating")
+    kw = dict(camera_make=cam_make, camera_model=cam_model, lens_make=lens_make, lens_model=lens_model,
+              focal_length_mm=focal, focal_length_35mm=focal_length_35mm(focal, fmt), format=fmt,
+              exposure_override=exposure, capture_date=text("capture_date"),
+              location_city=text("location_city"), location_state=text("location_state"),
+              location_country=text("location_country"), location_name=text("location_name"),
+              location_country_code=text("location_code"),
               gps_latitude=(parse_gps(text("gps")) or (None, None))[0],
               gps_longitude=(parse_gps(text("gps")) or (None, None))[1],
-              push_pull=int(f.get("push_pull") or 0), capture_roll=roll_name, capture_frame=frame)
-    stock = stock_by_id(text("film_stock_id")) if text("film_stock_id") else None
+              push_pull=push, capture_roll=roll_name, capture_frame=frame, developer=text("developer"),
+              scanning=value("scanner"), notes=text("notes"), artist=text("artist"), copyright=text("copyright"),
+              rating=int(rating) if rating.isdigit() else None)
+    film, iso = "", None
     if stock:
+        iso = stock.get("iso")
         kw.update(film=stock["displayName"], film_stock_id=stock["id"],
-                  film_manufacturer=stock.get("manufacturer", ""), film_iso=stock.get("iso"),
-                  film_color_type=stock.get("colorType", ""), format=stock.get("format", ""))
+                  film_manufacturer=stock.get("manufacturer", ""), film_iso=iso,
+                  film_color_type=stock.get("colorType", ""))
+        film = _stock_name(stock)
+        if iso and not re.search(rf"\b{iso}\b", film):
+            film += f" {iso}"
+        if iso and push:
+            film += f" @ {round(iso * 2 ** push)}"         # the speed it was exposed at (EI)
+
+    # The caption: one paragraph each, like Negative Lab Pro's
+    camera, lens = " ".join(x for x in (cam_make, cam_model) if x), " ".join(x for x in (lens_make, lens_model) if x)
+    scan = " | ".join(x for x in (value("scanner"), text("scan_light"), text("scan_holder")) if x)
+    process, developer = value("process"), text("developer")
+    dev = (f"Developed by {developer}" + (f" | {process}" if process else "")) if developer else \
+        (f"Developed in {process}" if process else "")
+    converter = " | ".join(x for x in (f"DumbConvert {__version__}", f"Look: {text('look')}" if text("look") else "") if x)
+    kw["description_text"] = "\n\n".join(x for x in (
+        text("notes"), " | ".join(x for x in (camera, lens, film) if x),
+        f"Digitized with {scan}" if scan else "", dev, converter) if x)
+
+    # Keywords: Negative Lab Pro's set (the film's name and its speed apart), then your own
+    words = ["Film", fmt]
+    if stock:
+        name = _stock_name(stock)
+        words += [re.sub(rf"\s+{iso}$", "", name) if iso else name, str(iso or "")]
+    words += [cam_make, cam_model, lens_make, lens_model, "Digital Camera Scan", value("scanner"),
+              text("scan_light"), text("scan_holder"), process]
+    words += [w.strip() for w in re.split(r"[,;\n]", text("keywords"))]
+    kw["keywords"] = tuple(dict.fromkeys(w for w in words if w))
     return MetadataConfig(**kw)
 
 

@@ -636,5 +636,90 @@ class RefineTest(unittest.TestCase):
         self._check(True, self.SLIDERS)
 
 
+class FilmMetadataTest(unittest.TestCase):
+    """Exports carry the film camera, lens, exposure, caption and keywords the way Negative Lab Pro's do."""
+
+    FIELDS = {"camera_model": "Konica Hexar RF", "lens_model": "Voigtländer Color-Skopar 35mm f/2.5",
+              "film_stock_id": "film-gold-200", "push_pull": 1, "capture_date": "2024-06-21", "shutter": "1/125",
+              "aperture": "f/8", "format": "645", "developer": "Some Lab", "scanner": "Test Cam with Macro 60",
+              "scan_light": "Panel", "scan_holder": "Holder", "keywords": "summer, family", "notes": "Picnic",
+              "rating": "4", "artist": "A. Tester", "copyright": "© A. Tester", "location_city": "Kyoto",
+              "location_country": "Japan", "location_name": "Kyoto Station", "location_code": "JP",
+              "gps": "35.0116, 135.7681", "look": "Lab print"}
+
+    @staticmethod
+    def xmp(path) -> dict:
+        """The XMP packet's values by tag ("dc:subject" -> its list)."""
+        import xml.etree.ElementTree as ET
+        data = path.read_bytes()
+        start, end = data.index(b"<x:xmpmeta"), data.index(b"</x:xmpmeta>") + len(b"</x:xmpmeta>")
+        ns = {"http://purl.org/dc/elements/1.1/": "dc", "http://ns.adobe.com/exif/1.0/aux/": "aux",
+              "http://cipa.jp/exif/1.0/": "exifEX", "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/": "Iptc4xmpCore",
+              "http://ns.adobe.com/xap/1.0/": "xmp", "http://ns.adobe.com/photoshop/1.0/": "photoshop"}
+        out = {}
+        for el in ET.fromstring(data[start:end]).iter():
+            uri, _, tag = el.tag[1:].partition("}")
+            if uri in ns:
+                items = [li.text for li in el.iter() if li.tag.endswith("}li")]
+                out[f"{ns[uri]}:{tag}"] = items if items else el.text
+        return out
+
+    def test_the_names_are_read_like_a_photographer_writes_them(self):
+        self.assertEqual(engine.split_make("Konica Hexar RF"), ("Konica", "Hexar RF"))
+        self.assertEqual(engine.split_make("Mamiya-Sekor 80mm f/2.8"), ("Mamiya-Sekor", "80mm f/2.8"))
+        self.assertEqual(engine.split_make("Hexar RF"), ("", "Hexar RF"), "an unknown first word is not a make")
+        self.assertEqual(engine.split_make("Konica Hexar RF", "Konica"), ("Konica", "Hexar RF"))
+        self.assertEqual(engine.lens_focal_length("Summicron 50mm f/2"), "50 mm")
+        self.assertEqual(engine.format_from_name("Kodak Portra 400 - 120 - Roll 1"), "120")
+        self.assertEqual(engine.focal_length_35mm(80, "645"), 50)
+        self.assertEqual(engine.process_for_stock(engine.stock_by_id("film-vision3-250d-remjet")), "ECN-2")
+        self.assertEqual(engine.process_for_stock(engine.stock_by_id("film-gold-200")), "C41")
+        for typed, shutter in (("125", "1/125"), ("1/60s", "1/60"), ("2s", "2s"), ('1"', "1s"), ("fast", None)):
+            self.assertEqual(engine.normalize_shutter(typed), shutter, typed)
+        for typed, aperture in (("8", "f/8"), ("F2.8", "f/2.8"), ("ƒ/5,6", "f/5.6"), ("wide", None)):
+            self.assertEqual(engine.normalize_aperture(typed), aperture, typed)
+
+    def test_every_format_carries_the_film_metadata(self):
+        import piexif
+        meta = engine.metadata_from_exif(self.FIELDS, "Kodak Gold 200 - 120 - Roll 7", 1, test_file(dust=False))
+        out_dir = TMP / "film-metadata"
+        for fmt in ("jpg", "tif", "dng", "avif"):
+            with self.subTest(fmt=fmt):
+                out = engine.export(test_file(dust=False), out_dir, engine.Settings(),
+                                    engine.ExportOptions(fmt=fmt, size="long_edge", long_edge=400, overwrite=True), meta)
+                exif = piexif.load(str(out)) if fmt != "avif" else None      # piexif cannot open AVIF: XMP only
+                if exif is not None:
+                    zeroth, ex = exif["0th"], exif["Exif"]
+                    self.assertEqual(zeroth[piexif.ImageIFD.Make], b"Konica")
+                    self.assertEqual(zeroth[piexif.ImageIFD.Model], b"Hexar RF")
+                    self.assertEqual(zeroth[piexif.ImageIFD.Artist], b"A. Tester")
+                    self.assertEqual(zeroth[piexif.ImageIFD.Copyright], b"(c) A. Tester")
+                    caption = zeroth[piexif.ImageIFD.ImageDescription].decode("ascii")
+                    self.assertIn("Konica Hexar RF | Voigtlander Color-Skopar 35mm f/2.5 | Kodak Gold 200 @ 400", caption,
+                                  "EXIF is ASCII: the accent drops off, the letter stays")
+                    self.assertIn("\n\nDigitized with Test Cam with Macro 60 | Panel | Holder", caption)
+                    self.assertIn("\n\nDeveloped by Some Lab | C41", caption)
+                    self.assertEqual(ex[piexif.ExifIFD.LensMake], b"Voigtlander")
+                    self.assertEqual(ex[piexif.ExifIFD.LensModel], b"Color-Skopar 35mm f/2.5")
+                    self.assertEqual(ex[piexif.ExifIFD.FocalLength], (35, 1), "from the lens's name")
+                    self.assertEqual(ex[piexif.ExifIFD.FocalLengthIn35mmFilm], 22, "35mm on 645")
+                    self.assertEqual(ex[piexif.ExifIFD.ExposureTime], (1, 125))
+                    self.assertEqual(ex[piexif.ExifIFD.FNumber], (8, 1))
+                    self.assertEqual(ex[piexif.ExifIFD.ISOSpeedRatings], 200, "the box speed; the push is in the caption")
+                    self.assertEqual(ex[piexif.ExifIFD.DateTimeOriginal], b"2024:06:21 00:00:00")
+                x = self.xmp(out)
+                self.assertEqual(x["dc:creator"], ["A. Tester"])
+                self.assertEqual(x["dc:rights"], ["© A. Tester"])
+                self.assertTrue(x["dc:description"][0].startswith("Picnic\n\nKonica Hexar RF | Voigtländer"))
+                self.assertEqual(x["dc:subject"], ["Film", "645", "Kodak Gold", "200", "Konica", "Hexar RF", "Voigtländer",
+                                                   "Color-Skopar 35mm f/2.5", "Digital Camera Scan",
+                                                   "Test Cam with Macro 60", "Panel", "Holder", "C41", "summer", "family"])
+                self.assertEqual(x["aux:Lens"], "Color-Skopar 35mm f/2.5")
+                self.assertEqual(x["exifEX:LensModel"], "Color-Skopar 35mm f/2.5")
+                self.assertEqual((x["photoshop:City"], x["photoshop:Country"]), ("Kyoto", "Japan"))
+                self.assertEqual((x["Iptc4xmpCore:Location"], x["Iptc4xmpCore:CountryCode"]), ("Kyoto Station", "JP"))
+                self.assertEqual(x["xmp:Rating"], "4")
+
+
 if __name__ == "__main__":
     unittest.main()

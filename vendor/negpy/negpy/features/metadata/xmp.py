@@ -17,6 +17,9 @@ _NS = {
     "photoshop": "http://ns.adobe.com/photoshop/1.0/",
     "exif": "http://ns.adobe.com/exif/1.0/",
     "xmp": "http://ns.adobe.com/xap/1.0/",
+    "aux": "http://ns.adobe.com/exif/1.0/aux/",
+    "exifEX": "http://cipa.jp/exif/1.0/",
+    "Iptc4xmpCore": "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
     "negpy": "https://negpy.app/ns/1.0/",
 }
 
@@ -33,6 +36,16 @@ def _sub(parent: ET.Element, prefix: str, tag: str, text: str) -> None:
     ET.SubElement(parent, f"{{{_NS[prefix]}}}{tag}").text = text
 
 
+def _container(parent: ET.Element, prefix: str, tag: str, kind: str, items: list[str]) -> None:
+    """An RDF array: Bag (unordered), Seq (ordered) or Alt (one x-default language entry)."""
+    holder = ET.SubElement(ET.SubElement(parent, f"{{{_NS[prefix]}}}{tag}"), f"{{{_NS['rdf']}}}{kind}")
+    for item in items:
+        li = ET.SubElement(holder, f"{{{_NS['rdf']}}}li")
+        if kind == "Alt":
+            li.set("{http://www.w3.org/XML/1998/namespace}lang", "x-default")
+        li.text = item
+
+
 def build_xmp_xml(payload: MetadataPayload, *, standalone: bool = True) -> str:
     """Build a standards-compliant XMP packet string."""
     root = ET.Element(f"{{{_NS['x']}}}xmpmeta")
@@ -40,7 +53,7 @@ def build_xmp_xml(payload: MetadataPayload, *, standalone: bool = True) -> str:
     desc = ET.SubElement(rdf, f"{{{_NS['rdf']}}}Description")
     desc.set(f"{{{_NS['rdf']}}}about", "")
 
-    for prefix in ("dc", "photoshop", "exif", "xmp", "negpy"):
+    for prefix in ("dc", "photoshop", "exif", "xmp", "aux", "exifEX", "Iptc4xmpCore", "negpy"):
         desc.set(f"xmlns:{prefix}", _NS[prefix])
 
     # negpy namespace: the original film capture. A structured mirror, with standard EXIF
@@ -53,6 +66,12 @@ def build_xmp_xml(payload: MetadataPayload, *, standalone: bool = True) -> str:
         _sub(desc, "negpy", "CaptureLensMake", payload.lens_make)
     if payload.lens_model:
         _sub(desc, "negpy", "CaptureLensModel", payload.lens_model)
+        if payload.exif_flags.lens:
+            # where Lightroom and Capture One read the lens of a file that is not a camera raw
+            _sub(desc, "aux", "Lens", payload.lens_model)
+            _sub(desc, "exifEX", "LensModel", payload.lens_model)
+    if payload.lens_make and payload.exif_flags.lens:
+        _sub(desc, "exifEX", "LensMake", payload.lens_make)
     if payload.focal_length_mm is not None:
         _sub(desc, "negpy", "CaptureFocalLength", _to_rational(payload.focal_length_mm))
     if payload.max_aperture is not None:
@@ -92,6 +111,10 @@ def build_xmp_xml(payload: MetadataPayload, *, standalone: bool = True) -> str:
         _sub(desc, "photoshop", "State", payload.location_state)
     if payload.location_country:
         _sub(desc, "photoshop", "Country", payload.location_country)
+    if payload.location_name:
+        _sub(desc, "Iptc4xmpCore", "Location", payload.location_name)
+    if payload.location_country_code:
+        _sub(desc, "Iptc4xmpCore", "CountryCode", payload.location_country_code)
     if payload.gps_latitude is not None and payload.gps_longitude is not None:
         lat, lon = xmp_gps(payload.gps_latitude, payload.gps_longitude)
         _sub(desc, "exif", "GPSLatitude", lat)
@@ -127,16 +150,20 @@ def build_xmp_xml(payload: MetadataPayload, *, standalone: bool = True) -> str:
     if payload.rating:
         _sub(desc, "xmp", "Rating", payload.rating)
 
-    keywords: list[str] = []
-    for val in (payload.film_stock, payload.film_manufacturer, payload.film_format, payload.film_color_type):
-        if val and val not in keywords:
-            keywords.append(val)
+    if payload.image_description:
+        _container(desc, "dc", "description", "Alt", [payload.image_description])
+    if payload.artist:
+        _container(desc, "dc", "creator", "Seq", [payload.artist])
+    if payload.copyright:
+        _container(desc, "dc", "rights", "Alt", [payload.copyright])
+
+    keywords: list[str] = list(payload.keywords)
+    if not keywords:
+        for val in (payload.film_stock, payload.film_manufacturer, payload.film_format, payload.film_color_type):
+            if val and val not in keywords:
+                keywords.append(val)
     if keywords:
-        subject = ET.SubElement(desc, f"{{{_NS['dc']}}}subject")
-        bag = ET.SubElement(subject, f"{{{_NS['rdf']}}}Bag")
-        for kw in keywords:
-            li = ET.SubElement(bag, f"{{{_NS['rdf']}}}li")
-            li.text = kw
+        _container(desc, "dc", "subject", "Bag", keywords)
 
     body = ET.tostring(root, encoding="unicode", xml_declaration=False)
     if standalone:

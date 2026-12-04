@@ -1679,6 +1679,82 @@ class SessionSaveTest(AppTestCase):
         self.assertTrue(fresh.session_dirty(), "the work since the save is not saved yet")
 
 
+class FilmMetadataTest(AppTestCase):
+    """The Exif tab's film fields: roll defaults under More details, a frame's own value on top,
+    values worked out from the names, Settings in every file, all of it saved with the session."""
+
+    def open_roll(self, frames=2):
+        self.win = window()                   # a roll of its own: "Test roll" keeps the frame count it was made with
+        self.win.add_rolls([test_roll(frames, name="Metadata roll")])
+        idle(self.win)
+        return self.win
+
+    def type_field(self, w, text):
+        w.setFocus()
+        w.setText(text)
+        w.editingFinished.emit()
+        pump()
+
+    def test_roll_defaults_frame_values_and_the_exported_file(self):
+        import json
+
+        import piexif
+        app.set_pref("artist", "A. Tester")
+        self.addCleanup(app.set_pref, "artist", "")
+        win = self.open_roll(2)
+        g = win.groups[0]
+        win.camera_edit.set_value("Konica Hexar RF")
+        win.on_camera()
+        win.roll_more_btn.click()
+        self.assertTrue(win.roll_more["developer"].isVisible(), "More details did not open")
+        self.type_field(win.roll_more["developer"], "Some Lab")
+        self.type_field(win.roll_more["focal_length"], "35mm")
+        self.assertEqual(g.meta, {"developer": "Some Lab", "focal_length": "35 mm"})
+
+        win.set_tab(1)
+        pump()
+        panel = win.exif_panel.widgets
+        self.assertEqual(panel["developer"].placeholderText(), "Some Lab" + app.exif_panel.FROM_ROLL)
+        self.assertEqual(panel["camera_make"].placeholderText(), "Konica" + app.exif_panel.AUTO)
+        self.type_field(panel["shutter"], "125")
+        self.type_field(panel["aperture"], "wide open")           # not an aperture: not kept
+        p = win.current
+        self.assertEqual(p.exif.get("shutter"), "1/125", "a light meter's 125 is 1/125")
+        self.assertNotIn("aperture", p.exif)
+        self.assertNotIn("shutter", win.photos[1].exif, "only the selected frame changed")
+
+        win.export_extra = {"dest": str(support.TMP / f"meta-{time.time_ns()}"), "per_roll": False, "reveal": False}
+        win.export_opts = app.engine.ExportOptions(fmt="jpg", size="long_edge", long_edge=400)
+        win._export([p])
+        end = time.time() + 120
+        while win._export_left and time.time() < end:
+            pump(0.05)
+        out = next(app.Path(win.export_extra["dest"]).glob("*.jpg"))
+        exif = piexif.load(str(out))
+        self.assertEqual(exif["0th"][piexif.ImageIFD.Model], b"Hexar RF")
+        self.assertEqual(exif["0th"][piexif.ImageIFD.Artist], b"A. Tester", "Settings › Photographer")
+        self.assertEqual(exif["Exif"][piexif.ExifIFD.ExposureTime], (1, 125))
+        self.assertEqual(exif["Exif"][piexif.ExifIFD.FocalLength], (35, 1))
+        self.assertIn(b"Developed by Some Lab", exif["0th"][piexif.ImageIFD.ImageDescription])
+
+        data = json.loads(json.dumps(win._session()))           # what a save keeps
+        fresh = window()
+        fresh.restore_session(data)
+        idle(fresh)
+        self.assertEqual(fresh.groups[0].meta, g.meta)
+        self.assertEqual(fresh.groups[0].photos[0].exif.get("shutter"), "1/125")
+        close(fresh)
+
+    def test_set_as_roll_defaults_moves_the_new_fields_too(self):
+        win = self.open_roll(2)
+        g = win.groups[0]
+        win.current.exif.update({"process": "ECN-2", "notes": "Beach", "shutter": "1/60"})
+        win.exif_to_roll()
+        self.assertEqual(g.meta, {"process": "ECN-2", "notes": "Beach"}, "a shutter speed is one frame's own")
+        self.assertEqual(win.current.exif, {"shutter": "1/60"})
+        self.assertEqual(win.exif_value(win.photos[1], "process"), "ECN-2")
+
+
 class LightSettingTest(AppTestCase):
     """Settings › Scanning light: one switch for the whole setup, never undone with an edit."""
 

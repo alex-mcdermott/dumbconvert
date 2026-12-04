@@ -127,6 +127,15 @@ class MetadataPayload:
     rating: str = ""
     exif_flags: ExifWriteFlags = ExifWriteFlags()
 
+    artist: str = ""
+    copyright: str = ""
+    keywords: tuple[str, ...] = ()
+    focal_length_35mm: Optional[float] = None
+    location_name: str = ""
+    location_country_code: str = ""
+    # The caption came finished from MetadataConfig.description_text, so UserComment does not repeat it.
+    custom_description: bool = False
+
     def developer_display(self) -> str:
         """Developer at its working strength, the way a note would read it."""
         return " ".join(p for p in (self.developer, self.dilution) if p)
@@ -259,7 +268,7 @@ class MetadataPayload:
         return pairs
 
     def has_any_data(self) -> bool:
-        return bool(self.rating or self.to_preview_pairs())
+        return bool(self.rating or self.artist or self.copyright or self.keywords or self.notes or self.to_preview_pairs())
 
 
 def _apex_from_f_number(f_number: float) -> float:
@@ -397,7 +406,7 @@ def build_metadata_payload(
     )
 
     desc_fields = resolve_description_fields(config.description_fields)
-    desc = build_image_description(draft, desc_fields)
+    desc = config.description_text.strip() or build_image_description(draft, desc_fields)
     if not desc and config.film and "film" in desc_fields:
         desc = config.film.strip()
 
@@ -442,6 +451,14 @@ def build_metadata_payload(
         push_pull=draft.push_pull,
         development_time=draft.development_time,
         development_temperature=draft.development_temperature,
-        rating=draft.rating,
+        rating=str(max(0, min(5, config.rating))) if config.rating is not None else draft.rating,
         exif_flags=exif_flags,
+        artist=config.artist.strip(),
+        copyright=config.copyright.strip(),
+        keywords=tuple(dict.fromkeys(k.strip() for k in config.keywords if k.strip())),
+        focal_length_35mm=config.focal_length_35mm,
+        location_name=config.location_name.strip(),
+        location_country_code=config.location_country_code.strip(),
+        notes=config.notes.strip(),
+        custom_description=bool(config.description_text.strip()),
     )
