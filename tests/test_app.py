@@ -1785,6 +1785,98 @@ class LightSettingTest(AppTestCase):
         self.assertTrue(all(p.settings.light == "white" for p in win.photos))
 
 
+class LensCorrectionTest(AppTestCase):
+    """Settings › Lens correction: a list of flat fields; each roll picks its own (35mm and 120, or
+    scans made with another lens or height, need another)."""
+
+    def setUp(self):
+        for key in ("flat_field", "lens_corrections"):
+            app.set_pref(key, "")
+            self.addCleanup(app.set_pref, key, "")
+
+    def test_each_roll_keeps_its_own_lens_correction(self):
+        flat35 = str(support.flat_photo(support.TMP / "lens" / "Panel 35mm.tif"))
+        flat120 = str(support.flat_photo(support.TMP / "lens" / "Panel 120.tif"))
+        self.win = win = window()
+        win.add_flat(flat35)
+        win.add_flat(flat120, "Medium format")
+        self.assertEqual(win.flat_library, [["Panel 35mm", flat35], ["Medium format", flat120]])
+        self.assertEqual(win.flat_field, flat120, "the photo just added is not the one for new rolls")
+        win.set_flat(flat35)
+        win.add_rolls([test_roll(2, name="Lens A"), test_roll(2, name="Lens B")])
+        idle(win)
+        a, b = win.groups
+        win._set_roll_stock(a, "other-color")
+        win._set_roll_stock(b, "other-color")
+        idle(win, 300)
+        self.assertTrue(all(ph.settings.flat_field == flat35 for ph in a.photos + b.photos), "new rolls missed the default")
+
+        measured = a.analysis_id
+        win.show_group(b)
+        win._toggle_details(b, True)
+        box = win.roll_flat_box
+        self.assertEqual(box.currentText(), "Lens correction: Panel 35mm")
+        box.setCurrentIndex(box.findData(flat120))
+        box.activated.emit(box.currentIndex())
+        self.assertTrue(b.analyzing, "the roll was not measured again")
+        idle(win, 300)
+        self.assertTrue(b.analyzed)
+        self.assertEqual(a.analysis_id, measured, "the other roll was measured again")
+        self.assertTrue(all(ph.settings.flat_field == flat120 for ph in b.photos))
+        self.assertTrue(all(ph.settings.flat_field == flat35 for ph in a.photos), "the other roll changed")
+        from PySide6.QtWidgets import QMenu           # right-click ▸ Lens Correction ▸ None does the same
+        menus = []
+
+        class Unshown(QMenu):                         # the menu as built, not opened
+            def exec(self, *_args):
+                menus.append(self)
+        app.QMenu = Unshown
+        try:
+            win._group_menu(a, QPoint(0, 0))
+        finally:
+            app.QMenu = QMenu
+        lens = next(act.menu() for act in menus[0].actions() if act.text() == "Lens Correction")
+        choices = {act.text(): act for act in lens.actions()}
+        self.assertEqual(list(choices), ["None", "Panel 35mm", "Medium format"])
+        self.assertTrue(choices["Panel 35mm"].isChecked())
+        choices["None"].trigger()
+        self.assertTrue(all(ph.settings.flat_field is None for ph in a.photos))
+
+        win.rename_flat(flat120, "120 at f/11")       # a name only: the rolls keep the photo
+        self.assertEqual(box.currentText(), "Lens correction: 120 at f/11")
+        win.flat_box.setCurrentIndex(win.flat_box.findData(flat120))
+        win.clear_flat()                              # off the list; the roll still uses it
+        self.assertEqual(win.flat_library, [["Panel 35mm", flat35]])
+        self.assertIsNone(win.flat_field)
+        self.assertEqual(box.currentText(), "Lens correction: Panel 120.tif")
+        self.assertTrue(all(ph.settings.flat_field == flat120 for ph in b.photos))
+
+        data = win._session()                         # the path is kept, not the name
+        self.assertEqual([g["flat_field"] for g in data["groups"]], ["", flat120])
+        old = {**data, "groups": [{k: v for k, v in g.items() if k != "flat_field"} for g in data["groups"]]}
+        win.set_flat(flat35)
+        fresh = window()
+        fresh.restore_session(data)
+        idle(fresh)
+        self.assertEqual([g.flat_field for g in fresh.groups], ["", flat120])
+        self.assertEqual([ph.settings.flat_field for ph in fresh.all_photos()], [None, None, flat120, flat120])
+        older = window()                              # saved before rolls had their own: the default
+        older.restore_session(old)
+        idle(older)
+        self.assertEqual([ph.settings.flat_field for ph in older.all_photos()], [flat35] * 4)
+
+    def test_the_flat_field_of_before_joins_the_list(self):
+        flat = str(support.flat_photo(support.TMP / "lens" / "Old panel.tif"))
+        app.set_pref("flat_field", flat)
+        self.win = win = window()
+        self.assertEqual(win.flat_library, [["Old panel", flat]])
+        self.assertEqual(win.flat_field, flat)
+        self.assertEqual(win.flat_box.currentText(), "Old panel")
+        win.add_frames([test_file()])
+        idle(win)
+        self.assertEqual(win.current.settings.flat_field, flat)
+
+
 class LogTest(unittest.TestCase):
     def test_errors_go_to_a_log_without_console(self):
         # Windows runs the app with pythonw: no console, so errors go to a log file
