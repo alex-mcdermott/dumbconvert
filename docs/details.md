@@ -20,8 +20,9 @@ When you add scans you choose how they are analysed:
     Lab print colours (see below); respools of Kodak Vision3 (CineStill, Flic Film, Silbersalz35)
     use Vision3's;
   - changing the stock while the roll is being analysed starts a new analysis at once;
-  - film, camera, roll name and frame number are written into the exported file (EXIF/XMP).
-    The scan's own EXIF is not copied, because it names the scanning camera.
+  - film, camera, lens, roll name and frame number are written into the exported file (EXIF/XMP),
+    with the rest of the Exif tab (see below). The scan's own EXIF is not copied, because it names
+    the scanning camera; it only fills in the "Scanned with" line of the caption.
 - **Single frames** (drop on the right half): each picture is analysed on its own.
 
 Each roll is a group in the left column; click it to see its frames. Exports go into one
@@ -78,19 +79,41 @@ at any zoom (Alt + scroll sizes the brush). A new frame, a turn, a crop or strai
 ## Exif tab
 
 The **Exif** tab keeps the rolls, the photo and the filmstrip, and swaps the right column for the
-metadata written into exported files: **date**, **location**, **camera**, **lens** and **film stock**.
+metadata written into exported files, much as Negative Lab Pro's Lightroom exports carry it:
+
+| Section | Fields |
+|---|---|
+| Date & place | **Date**, **Location** (GPS), **City**, **Region**, **Country** |
+| Camera & lens | **Camera**, **Camera make**, **Lens**, **Lens make**, **Focal length**, **Aperture**, **Shutter** |
+| Film | **Stock**, **Format** (35mm, Half frame, 120, 645, 6x6, 6x7, 6x9, 4x5, 8x10, or type another), **Process** (C41, ECN-2, E6, B&W), **Lab**, **Scanned with** |
+| Description | **Rating** (1 to 5 stars), **Keywords** (a comma between them), **Notes** |
 
 - The roll details on the left are every frame's defaults; they show greyed out ("· from roll").
   Typing in the Exif tab gives the selected frames their own value; clearing a field goes back to the roll's.
+  The less common roll details (format, process, lab, focal length, aperture, scanner, keywords, notes)
+  are folded away under **More details**, so the roll's card stays small. Shutter and rating are a
+  frame's own only.
+- Fields left empty in both places are worked out where that is safe, and show "· auto": the make
+  from the start of the name ("Konica Hexar RF" is made by Konica, model Hexar RF; a make the app does
+  not know stays part of the model, type it in the make field), the focal length from the lens's name
+  ("35mm f/2.5"), the format from the roll or file name ("… - 120 - Roll 1"), the process from the film
+  stock (ECN-2 for Kodak Vision3, B&W for black-and-white film, else C41), and "Scanned with" from the
+  scan's own EXIF ("Fujifilm X-T5 with Sigma 50mm f/2.8 DG Macro").
+- **Aperture** and **Shutter** are typed as you would write them: `8`, `f/8` or `F2.8`; `1/125`, `125`
+  (read as 1/125, as a light meter shows it) or `2s`. They are written as EXIF *FNumber* and *ExposureTime*.
+  The film's box speed is written as *ISO*; a push or pull shows in the caption ("Kentmere Pan 400 @ 800").
+- **Settings ▸ In every exported file**: your name (**Photographer**, written as EXIF *Artist* and XMP
+  *dc:creator*), the **Copyright** notice, and the **Light source** and **Film holder** of your scanning
+  setup, named in the caption.
 - **Date** is the day you shot the film, written as EXIF *DateTimeOriginal*: what the iPhone's Photos and
   Lightroom show as "taken" (without it they fall back to the scan or export date). It is a date picker:
   click it for a calendar, or type with the keyboard; an impossible date cannot be entered. Delete clears it.
   When exporting again from Lightroom, keep its metadata setting on "All Metadata" (or "All Except Camera Raw
   Info"): "Copyright Only" drops the date.
 - **Location** (magnifying glass) works like the Weather app: type a place, pick it from the list (↑ ↓ Return or a click), and its GPS coordinates
-  are attached. You can also paste coordinates (`35.0116, 135.7681`, a Google Maps link, `40.7128° N, 74.0060° W`).
-  Only coordinates go into the file, as the iPhone does: Photos and Lightroom show the place on their map
-  and look up its name themselves. The roll's Location field on the left works the same way.
+  are attached, with its **City**, **Region** and **Country** (and the place's own name and country code, kept
+  with them). You can also paste coordinates (`35.0116, 135.7681`, a Google Maps link, `40.7128° N, 74.0060° W`);
+  then only the coordinates change. The roll's Location field on the left works the same way.
   The search uses Photon (photon.komoot.io, OpenStreetMap data); only the typed words are sent.
 - Under the photo: **Copy EXIF**, **Paste to Selected**, **Paste to Whole Roll**, **Set as Roll Defaults**
   (this frame's values become the roll's details) and **Clear Selected** (back to the roll's details).
@@ -98,6 +121,17 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
 - **Camera and lens presets**, in the Exif tab and in the roll details alike: typing suggests matching presets;
   the ▾ inside the field lists them, saves the current value as a preset, and opens **Edit Presets…**.
   One shared list, saved between sessions.
+- **What the file gets.** EXIF: *Make* and *Model* (the film camera), *LensMake*, *LensModel*, *FocalLength*
+  (and *FocalLengthIn35mmFormat* for a format whose frame size is known: 80 mm on 645 is 50 mm), *FNumber*,
+  *ExposureTime*, *ISO*, *DateTimeOriginal*, GPS, *Artist*, *Copyright* and *ImageDescription*, the caption.
+  EXIF text holds plain letters only, so accents are dropped there (Voigtländer becomes Voigtlander); the XMP
+  copy keeps them. XMP: *dc:description* (the caption), *dc:subject* (the keywords), *dc:creator*, *dc:rights*,
+  *photoshop:City / State / Country*, *Iptc4xmpCore:Location / CountryCode*, *aux:Lens*, *exifEX:LensModel*,
+  *xmp:Rating*, and NegPy's own film fields. The caption is a few paragraphs: your notes; camera | lens | film
+  (with the speed it was exposed at when pushed or pulled); "Digitized with" scanner | light source | holder;
+  "Developed by" lab | process; and the DumbConvert version and print look. The keywords are Negative Lab
+  Pro's set (Film, the format, the film's name and its speed, camera and lens make and model, "Digital Camera
+  Scan", the scanner, light source and holder, the process), then your own.
 - **Saved as you go**: a field lights up when its value is stored, and "✓ Saved · 3 frames" shows how many
   frames it reached. Roll details say so in the status bar.
 - **Roll details** fold away (ROLL DETAILS), so a session with several rolls keeps the list in view.
@@ -112,7 +146,8 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
 - **Straighten**: ±15° slider, or **Auto**, which levels the picture using the film frame's edges.
   The empty corners are cropped away.
 - **Roll details**: film stock, camera, lens, date shot (2024 / 2024-06 / 2024-06-21), location
-  and push/pull, all written into exported files.
+  and push/pull, and under **More details** format, process, lab, focal length, aperture, scanner,
+  keywords and notes, all written into exported files.
 
 ## Export formats
 

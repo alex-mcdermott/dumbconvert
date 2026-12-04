@@ -101,6 +101,7 @@ class Group:
     location: str = ""        # GPS coordinates "lat, lon" for the whole roll
     location_label: str = ""  # the place picked in the search, shown instead of the numbers
     push_pull: int = 0        # stops: -3 .. +3
+    meta: dict = field(default_factory=dict)   # the roll's other Exif defaults (format, lab, keywords...), keyed like Photo.exif
     analyzed: bool = False
     analyzing: bool = False
     progress: float = 0.0     # 0 .. 1 while analysing
@@ -620,7 +621,8 @@ def button(text: str, slot=None, name: str = "") -> QPushButton:
 
 # Preferences: the few choices that outlive a session (the Settings tab). Stored by macOS in
 # ~/Library/Preferences, next to the key bindings and the camera / lens presets.
-PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple"}
+PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple",
+                 "artist": "", "copyright": "", "scan_light": "", "scan_holder": ""}   # written into every export
 
 
 def pref(key: str):
@@ -4187,8 +4189,86 @@ class MainWindow(QMainWindow):
             lay.addWidget(w)
         for w in (self.camera_edit, self.lens_edit, self.place_edit):
             w.returnPressed.connect(self.escape)     # Return: done typing, keys drive the scanner again
+        self._build_roll_more(lay)
         p.setVisible(False)
         return p
+
+    # The roll details' less common fields, folded away under "More details" so the card stays small.
+    # (key, placeholder): the keys are Photo.exif's; the values live in Group.meta.
+    ROLL_MORE = [("format", "Format"), ("process", "Process"), ("developer", "Lab (who developed it)"),
+                 ("focal_length", "Focal length"), ("aperture", "Aperture"), ("scanner", "Scanned with"),
+                 ("keywords", "Keywords (comma between them)"), ("notes", "Notes")]
+
+    def _build_roll_more(self, lay: QVBoxLayout):
+        self.roll_more_btn = FadeButton("More details")
+        self.roll_more_btn.setObjectName("fold")
+        self.roll_more_btn.setCheckable(True)
+        self.roll_more_btn.setCursor(Qt.PointingHandCursor)
+        self.roll_more_btn.setToolTip("Format, development, lens, scanner, keywords and notes: written into exported files")
+        chevron = Chevron()
+        chevron.clicked.connect(lambda _=False: self.roll_more_btn.toggle())
+        head = QHBoxLayout()
+        head.setSpacing(0)
+        head.addWidget(self.roll_more_btn, 1)
+        head.addWidget(chevron)
+        lay.addLayout(head)
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(8)
+        self.roll_more: dict[str, QWidget] = {}
+        for key, hint in self.ROLL_MORE:
+            if key in exif_panel.CHOICES:
+                w = exif_panel.choice_combo(exif_panel.CHOICES[key], lambda v, k=key: self.on_roll_more(k, v))
+                w.installEventFilter(self._select_on_focus)
+            else:
+                w = QLineEdit()
+                w.setPlaceholderText(hint)
+                w.editingFinished.connect(lambda k=key, w=w: self.on_roll_more(k, w.text()))
+                w.returnPressed.connect(self.escape)
+            w.setMinimumWidth(0)
+            body_lay.addWidget(w)
+            self.roll_more[key] = w
+        body.setVisible(False)
+        lay.addWidget(body)
+
+        def fold(open_: bool):
+            chevron.setChecked(open_)
+            body.setVisible(open_)
+        self.roll_more_btn.toggled.connect(fold)
+
+    def _show_roll_more(self, g: Group):
+        """The folded roll details' values, and what each frame gets when one is empty (as its hint)."""
+        auto = engine.exif_auto({"film_stock_id": g.stock_id, "lens_model": g.lens}, g.name,
+                                g.photos[0].path if g.photos else None)
+        for key, hint in self.ROLL_MORE:
+            w, value = self.roll_more[key], str(g.meta.get(key) or "")
+            hint = f"{hint.split(' (')[0]}: {auto[key]}" if auto.get(key) else hint
+            if key in exif_panel.CHOICES:
+                exif_panel.show_choice(w, value, hint)
+            else:
+                w.setText(value)
+                w.setPlaceholderText(hint)
+                w.setCursorPosition(0)
+
+    def on_roll_more(self, key: str, value: str):
+        g = self.group
+        if not g or g.kind != "roll":
+            return
+        value = value.strip()
+        check = {"focal_length": engine.normalize_focal_length, "aperture": engine.normalize_aperture}.get(key)
+        if check and check(value) is None:
+            self.statusBar().showMessage(f"“{value}” is not understood. Try e.g. 50 mm or f/8.")
+            self._show_roll_more(g)
+            return
+        value = check(value) if check else value
+        if value == str(g.meta.get(key) or ""):
+            return                                       # left the field without changing it
+        if value:
+            g.meta[key] = value
+        else:
+            g.meta.pop(key, None)
+        self._roll_saved(self.roll_more[key], dict(self.ROLL_MORE)[key].split(" (")[0].lower())
 
     def _build_settings(self) -> QWidget:
         """The Settings tab: the few things that belong to you or your scanning setup, not to a photo."""
@@ -4313,6 +4393,22 @@ class MainWindow(QMainWindow):
             button("Edit…", lambda: edit("cameras", "Camera Presets")))
         row(lay, "Lenses", "The lenses offered when you fill in a roll's details.",
             button("Edit…", lambda: edit("lenses", "Lens Presets")))
+
+        # Written into every exported file, like a Lightroom metadata preset
+        lay = section("In every exported file")
+        self.pref_text: dict[str, QLineEdit] = {}
+        for key, name, about, example in (
+                ("artist", "Photographer", "Your name, as the file's creator.", "Your name"),
+                ("copyright", "Copyright", "The copyright notice.", "© Your name"),
+                ("scan_light", "Light source", "The light under the film, named in the caption.", "e.g. CS-Lite"),
+                ("scan_holder", "Film holder", "What holds the film, named in the caption.", "e.g. Essential Film Holder")):
+            edit_ = QLineEdit(pref(key))
+            edit_.setPlaceholderText(example)
+            edit_.setFixedWidth(190)
+            edit_.editingFinished.connect(lambda k=key, e=edit_: set_pref(k, e.text().strip()))
+            edit_.returnPressed.connect(self.escape)
+            self.pref_text[key] = edit_
+            row(lay, name, about, edit_)
 
         # About
         lay = section("About")
@@ -4890,7 +4986,7 @@ class MainWindow(QMainWindow):
         from dataclasses import asdict
         return {"pid": os.getpid(), "groups": [
             {"kind": g.kind, "name": g.name, "stock_id": g.stock_id, "no_stock": g.no_stock, "camera": g.camera, "lens": g.lens, "date": g.date,
-             "location": g.location, "location_label": g.location_label, "push_pull": g.push_pull,
+             "location": g.location, "location_label": g.location_label, "push_pull": g.push_pull, "meta": dict(g.meta),
              "photos": [{"path": str(ph.path), "settings": asdict(ph.settings), "exif": ph.exif} for ph in g.photos]}
             for g in self.groups]}
 
@@ -5035,6 +5131,7 @@ class MainWindow(QMainWindow):
             g = Group(kind=gd.get("kind", "frames"), name=gd.get("name", "Roll"))
             for k in ("stock_id", "no_stock", "camera", "lens", "date", "location", "location_label", "push_pull"):
                 setattr(g, k, gd.get(k, getattr(g, k)))
+            g.meta = dict(gd.get("meta") or {})
             self._add_group(g, [])
             for e in entries:
                 photo = Photo(path=Path(e["path"]), group=g)
@@ -5172,6 +5269,7 @@ class MainWindow(QMainWindow):
         self.date_edit.set_iso(g.date)
         self.place_edit.setText(g.location_label or g.location)
         self.push_box.setCurrentIndex(max(self.push_box.findData(g.push_pull), 0))
+        self._show_roll_more(g)
         self._update_roll_status(g)
 
     def _update_roll_status(self, g: Group):
@@ -5194,6 +5292,7 @@ class MainWindow(QMainWindow):
         exif_panel.flash(widget)
         g = self.group
         self.statusBar().showMessage(f"✓ Saved {what} for {g.name} ({len(g.photos)} frames)", 2500)
+        self._show_roll_more(g)                       # its hints follow the lens and the film
         self.refresh_exif()
 
     def on_camera(self):
@@ -5215,6 +5314,11 @@ class MainWindow(QMainWindow):
         g = self.group
         if g and g.kind == "roll":
             g.location, g.location_label = f"{lat:.6f}, {lon:.6f}", label
+            for k, v in exif_panel.place_parts(label).items():   # city, region, country...
+                if v:
+                    g.meta[k] = v
+                else:
+                    g.meta.pop(k, None)
             self._roll_saved(self.place_edit, f"location {label}")
 
     def on_roll_coords(self, text: str):
@@ -5222,6 +5326,8 @@ class MainWindow(QMainWindow):
         if g and g.kind == "roll":
             c = engine.parse_gps(text)
             g.location, g.location_label = (f"{c[0]:.6f}, {c[1]:.6f}" if c else ""), ""
+            for k in exif_panel.PLACE_KEYS:              # coordinates alone: no place name
+                g.meta.pop(k, None)
             self._roll_saved(self.place_edit, "location")
 
     def on_stock_changed(self, _index: int):
@@ -5239,6 +5345,7 @@ class MainWindow(QMainWindow):
             self._set_roll_stock(g, stock_id)
         if not stock_id:
             self.stock_box.lineEdit().setText("No film stock")
+        self._show_roll_more(g)                       # the process follows the film
         self._refresh_stock_needed()
 
     def _refresh_stock_needed(self):
@@ -5548,6 +5655,12 @@ class MainWindow(QMainWindow):
                  + section("CONVERSION", [("Look", conversion)]))
         head = f"<div style='margin-bottom:4px'>{note.strip().replace('&nbsp;', '')}</div>" if note else ""
         return f"{head}<table cellspacing='0' cellpadding='2'>{table}</table>"
+
+    @staticmethod
+    def _look_name(st: engine.Settings) -> str:
+        """The print look, for the exported file's caption ("" for none)."""
+        look = dict(engine.print_looks(st.grayscale)).get(st.paper, "None")
+        return "" if look == "None" else look
 
     def on_note(self, p: Photo, note):
         p.note = "" if note.startswith("ERROR") else note
@@ -6226,15 +6339,23 @@ class MainWindow(QMainWindow):
 
     def exif_fallback(self, p: Photo, key: str) -> str:
         attr = self.ROLL_DEFAULTS.get(key)
+        if not attr:                              # the other fields: the roll's in Group.meta
+            return "" if key in exif_panel.FRAME_ONLY or not p.group else str(p.group.meta.get(key) or "")
         return str(getattr(p.group, attr, "") or "") if attr and p.group else ""
+
+    def meta_keys(self) -> list[str]:
+        """The fields a roll keeps in Group.meta (the hidden parts of a picked place included)."""
+        return [k for k in dict.fromkeys(exif_panel.KEYS + list(exif_panel.PLACE_KEYS))
+                if k not in self.ROLL_DEFAULTS and k not in exif_panel.FRAME_ONLY]
 
     def exif_value(self, p: Photo, key: str) -> str:
         return str(p.exif.get(key) or "") or self.exif_fallback(p, key)
 
     def exif_fields(self, p: Photo) -> dict:
         """Everything written into this frame's exported file."""
-        f = {k: self.exif_value(p, k) for k in exif_panel.KEYS}
+        f = {k: self.exif_value(p, k) for k in dict.fromkeys(exif_panel.KEYS + list(exif_panel.PLACE_KEYS))}
         f["push_pull"] = p.group.push_pull if p.group else 0
+        f.update({k: pref(k) for k in ("artist", "copyright", "scan_light", "scan_holder")})   # Settings: every file
         return f
 
     def refresh_exif(self):
@@ -6245,6 +6366,9 @@ class MainWindow(QMainWindow):
             self.exif_panel.show_values("No frame selected", {})
             return
         values = {}
+        p0 = ps[0]
+        auto = engine.exif_auto({k: self.exif_value(p0, k) for k in ("camera_model", "lens_model", "film_stock_id")},
+                                p0.group.name if p0.group and p0.group.kind == "roll" else "", p0.path)
         for k in exif_panel.KEYS:
             effective = {self.exif_value(p, k) for p in ps}
             own, fallback = str(ps[0].exif.get(k) or ""), self.exif_fallback(ps[0], k)
@@ -6252,7 +6376,7 @@ class MainWindow(QMainWindow):
                 own = str(ps[0].exif.get("gps_label") or own)
                 g = ps[0].group
                 fallback = (g.location_label or g.location) if g else ""
-            values[k] = (own, fallback, len(effective) == 1)
+            values[k] = (own, fallback, len(effective) == 1, auto.get(k, ""))
         n = len(ps)
         info = (f"{n} frames" if n > 1 else
                 f"Frame {self.photos.index(ps[0]) + 1}" if ps[0] in self.photos else ps[0].path.stem)
@@ -6273,10 +6397,20 @@ class MainWindow(QMainWindow):
         if key == "gps" and str(value).strip():
             lat, lon = engine.parse_gps(str(value))
             value = f"{lat:.6f}, {lon:.6f}"          # a pasted link becomes clean coordinates
+        check = {"focal_length": engine.normalize_focal_length, "aperture": engine.normalize_aperture,
+                 "shutter": engine.normalize_shutter}.get(key)
+        if check:
+            if check(str(value)) is None:
+                self.statusBar().showMessage(f"“{value}” is not understood. Try e.g. 50 mm, f/8 or 1/125.")
+                self.refresh_exif()
+                return
+            value = check(str(value))             # one way of writing it: 1/125, f/8, 50 mm
         ps = self.exif_targets()
         for p in ps:
             if key == "gps":
                 p.exif.pop("gps_label", None)     # typed coordinates: no place name to show
+                p.exif.pop("location_name", None)
+                p.exif.pop("location_code", None)
             if str(value).strip():
                 p.exif[key] = value
             else:
@@ -6293,6 +6427,9 @@ class MainWindow(QMainWindow):
                 p.exif["gps_label"] = fields["gps_label"]
             else:
                 p.exif.pop("gps_label", None)
+            for k in exif_panel.PLACE_KEYS:       # and with its own parts: none left from another place
+                if k in fields and not str(fields[k]).strip():
+                    p.exif.pop(k, None)
 
     def on_exif_apply(self, fields: dict):
         ps = self.exif_targets()
@@ -6303,7 +6440,8 @@ class MainWindow(QMainWindow):
 
     def exif_copy(self):
         if self.current:
-            self._exif_clipboard = {k: self.exif_value(self.current, k) for k in exif_panel.KEYS}
+            self._exif_clipboard = {k: self.exif_value(self.current, k)
+                                    for k in dict.fromkeys(exif_panel.KEYS + list(exif_panel.PLACE_KEYS))}
             label = self.current.exif.get("gps_label") or (self.current.group.location_label
                                                           if self.current.group and not self.current.exif.get("gps") else "")
             self._exif_clipboard["gps_label"] = label
@@ -6335,7 +6473,10 @@ class MainWindow(QMainWindow):
         stock_id = self.exif_value(p, "film_stock_id")
         g.location = self.exif_value(p, "gps")
         g.location_label = str(p.exif.get("gps_label") or (g.location_label if not p.exif.get("gps") else ""))
-        for k in ("camera_model", "lens_model", "capture_date", "film_stock_id", "gps", "gps_label"):
+        for k in self.meta_keys():
+            g.meta[k] = self.exif_value(p, k)
+        g.meta = {k: v for k, v in g.meta.items() if v}
+        for k in ("camera_model", "lens_model", "capture_date", "film_stock_id", "gps", "gps_label", *self.meta_keys()):
             p.exif.pop(k, None)                  # now the roll's, so not this frame's own
         self._set_roll_stock(g, stock_id)        # the film also decides how the roll converts
         self._refresh_group_item(g)
@@ -7136,8 +7277,8 @@ class MainWindow(QMainWindow):
             is_roll = bool(g and g.kind == "roll")
             dest = out_dir / g.name if is_roll and self.export_extra.get("per_roll", True) else out_dir
             fields = self.exif_fields(p)          # film, camera, lens, date, place, GPS go into the file
-            meta = (engine.metadata_from_exif(fields, g.name if is_roll else "",
-                                              g.photos.index(p) + 1 if is_roll else None)
+            meta = (engine.metadata_from_exif(fields | {"look": self._look_name(st)}, g.name if is_roll else "",
+                                              g.photos.index(p) + 1 if is_roll else None, p.path)
                     if is_roll or any(v for k, v in fields.items() if k != "push_pull") else None)
             tokens = self._tokens(p)
             self.export_pool.start(Job(lambda p=p, st=st, dest=dest, meta=meta, tokens=tokens:
