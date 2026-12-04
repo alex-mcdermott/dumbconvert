@@ -174,6 +174,43 @@ class RollTest(unittest.TestCase):
         self.assertEqual(list(outliers), [False, False, True, False])
 
 
+    def test_frames_are_measured_side_by_side_in_roll_order(self):
+        import threading
+        import time
+        files = [negative(TMP / "roll-par" / f"f{i}.tif", size=(300, 450), exposure=0.7 + 0.1 * i, dust=False) for i in range(6)]
+        frames = [(f, engine.Settings()) for f in files]
+        serial = [engine.frame_bounds(f, st) for f, st in frames]
+        real, threads, seen = engine.frame_bounds, set(), []
+
+        def slow(path, st):                       # long enough that frames overlap if they run together
+            threads.add(threading.get_ident())
+            time.sleep(0.2)
+            return real(path, st)
+        engine.frame_bounds = slow
+        try:
+            floors, ceils, *_ = engine.analyze_roll(frames, progress=lambda i, n: seen.append(i))
+        finally:
+            engine.frame_bounds = real
+        if engine._measure_pool()._max_workers > 1:
+            self.assertGreater(len(threads), 1, "the frames were measured one at a time")
+        self.assertEqual(seen, list(range(7)), "progress must count every frame, 0 to 6")
+        from negpy.features.exposure.normalization import pool_dye_slopes
+        pooled, _, _ = pool_dye_slopes(np.array([b[0] for b in serial]), np.array([b[1] for b in serial]))
+        np.testing.assert_allclose(floors, pooled.floors, atol=1e-6)
+        np.testing.assert_allclose(ceils, pooled.ceils, atol=1e-6)
+
+    def test_an_analysis_stops_when_its_progress_says_so(self):
+        files = [negative(TMP / "roll-stop" / f"f{i}.tif", size=(300, 450), dust=False) for i in range(12)]
+
+        class Stop(Exception):
+            pass
+
+        def progress(i, n):
+            if i >= 2:
+                raise Stop
+        with self.assertRaises(Stop):
+            engine.analyze_roll([(f, engine.Settings()) for f in files], progress=progress)
+
 class ThumbnailTest(unittest.TestCase):
     """Thumbnails keep the shrunk decode (NegPy keep_small): same picture, and still follow every edit."""
 

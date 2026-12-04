@@ -1363,24 +1363,57 @@ def roll_white_balance(paths: list[Path], progress=None) -> tuple | None:
     return (round(float(m[0]), 4), 1.0, round(float(m[2]), 4))
 
 
+_measure_pool_lock = threading.Lock()
+_measure_pool_ = None
+
+
+def _measure_pool():
+    """Threads that measure a roll's frames side by side. Kept for the app's life, so each keeps its
+    NegPy engine (engine._processor) instead of leaving one behind per analysis. One per 4 GB of memory,
+    at most 8 and no more than the cores: a frame being measured holds its whole scan."""
+    global _measure_pool_
+    with _measure_pool_lock:
+        if _measure_pool_ is None:
+            from concurrent.futures import ThreadPoolExecutor
+            import os
+            threads = max(1, min(os.cpu_count() or 4, 8, int(_ram_bytes() // (4 * 2.0**30))))
+            _measure_pool_ = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="roll-measure")
+        return _measure_pool_
+
+
 def analyze_roll(frames: list[tuple[Path, Settings]], progress=None) -> tuple[tuple, tuple, tuple, list[bool], tuple | None]:
     """One colour baseline for a whole roll: measure every frame, then pool (NegPy's pool_dye_slopes).
 
     Returns (floors, ceils, dye slope, outliers, grey axis). Outliers (a sunset, a red wall, a
     frame scanned differently) are left out of the baseline and keep their own measurement.
-    `progress(done, total)` is called as it goes, with the frames measured so far.
+    `progress(done, total)` is called as it goes, with the frames measured so far; an exception it
+    raises stops the analysis (the frames not started yet are not measured).
+    Frames are measured several at a time (decoding a scan is most of the work, and it runs
+    outside Python's lock); the results keep the roll's order.
     """
+    from concurrent.futures import as_completed
+
     from negpy.features.exposure.normalization import pool_dye_slopes, pool_neutral_axis
     from negpy.features.process.models import neutral_axis_tuple
 
-    floors, ceils, axes = [], [], []
-    for i, (path, st) in enumerate(frames):
-        if progress:
-            progress(i, len(frames))
-        f, c, a = frame_bounds(path, st)
-        floors.append(f)
-        ceils.append(c)
-        axes.append(a if st.mode == "color" else None)
+    n = len(frames)
+    if progress:
+        progress(0, n)
+    pool = _measure_pool()
+    jobs = {pool.submit(frame_bounds, path, st): i for i, (path, st) in enumerate(frames)}
+    measured: list = [None] * n
+    try:
+        for done, job in enumerate(as_completed(jobs), 1):
+            measured[jobs[job]] = job.result()
+            if progress:
+                progress(done, n)
+    except BaseException:
+        for job in jobs:
+            job.cancel()
+        raise
+    floors = [f for f, _c, _a in measured]
+    ceils = [c for _f, c, _a in measured]
+    axes = [a if st.mode == "color" else None for (_f, _c, a), (_p, st) in zip(measured, frames)]
     pooled, slope, outliers = pool_dye_slopes(np.array(floors), np.array(ceils))
     axis = pool_neutral_axis(axes, outliers)
     return (tuple(pooled.floors), tuple(pooled.ceils), slope, [bool(o) for o in outliers],
