@@ -696,6 +696,27 @@ class TrashAfterExportTest(AppTestCase):
         self.assertFalse(dlg.trash.isChecked())
 
 
+class FrameOrderTest(unittest.TestCase):
+    """A roll's frames are in film order: "Roll 2 - 2" comes before "Roll 2 - 10", as a file browser
+    shows them. Plain text order put 10 to 19 between 1 and 2, so frame numbers ({frame}, the
+    contact sheet) were wrong on any roll of ten frames or more."""
+
+    def test_frames_are_in_film_order(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            numbers = [1, 2, 3, 9, 10, 11, 20, 36]
+            for n in reversed(numbers):
+                (folder / f"Kodak Gold 200 - 35mm - Roll 7 - {n}.RAF").write_bytes(b"")
+            (folder / "notes.txt").write_bytes(b"")
+            found = app.MainWindow._images_in([folder])
+            self.assertEqual([int(f.stem.rsplit(" ", 1)[1]) for f in found], numbers)
+            # Files dropped one by one come in the order they were dragged; they are put in order too
+            loose = app.MainWindow._images_in([folder / f"Kodak Gold 200 - 35mm - Roll 7 - {n}.RAF" for n in (10, 2, 1)])
+            self.assertEqual([f.stem[-2:].strip() for f in loose], ["1", "2", "10"])
+
+
 class RollNameTest(AppTestCase):
     """Roll names come from folder names: a long one is cut short, and the pencil renames the roll."""
 
