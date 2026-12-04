@@ -610,6 +610,20 @@ class RollColourTest(unittest.TestCase):
         self.assertIsNone(engine.to_config(engine.Settings()).process.decode_wb)
         self.assertIsNone(engine.roll_white_balance([test_file(dust=False)]), "a TIFF scan has no camera white balance")
 
+    def test_a_dngs_white_balance_comes_from_its_header(self):
+        # AsShotNeutral is a RATIONAL tag: tifffile hands it over as numerator, denominator pairs.
+        # The as-shot balance is its inverse, over green: libraw's camera multipliers for a DNG.
+        import tifffile
+        dng = TMP / "wb" / "pixel-shift.dng"
+        dng.parent.mkdir(parents=True, exist_ok=True)
+        tifffile.imwrite(dng, np.zeros((8, 8, 3), np.uint16), photometric="rgb",
+                         extratags=[(50728, 5, 3, (438300, 1000000, 1000000, 1000000, 870300, 1000000), True)])
+        r, g, b = engine._as_shot_white_balance(dng)
+        self.assertAlmostEqual(r, 1 / 0.4383, places=4)
+        self.assertEqual(g, 1.0)
+        self.assertAlmostEqual(b, 1 / 0.8703, places=4)
+        self.assertEqual(engine.roll_white_balance([dng, dng]), (round(1 / 0.4383, 4), 1.0, round(1 / 0.8703, 4)))
+
 
 class RefineTest(unittest.TestCase):
     """Every Refine slider must change the picture."""

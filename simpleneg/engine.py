@@ -1341,22 +1341,52 @@ def view_from_raw(grid: np.ndarray, x: float, y: float) -> tuple[float, float]:
     return CoordinateMapping.map_raw_to_viewport(x, y, grid)
 
 
+def _as_shot_white_balance(path: Path) -> tuple | None:
+    """A camera RAW's as-shot white balance (R, 1, B over green), or None. A DNG's comes from its
+    AsShotNeutral tag, read from the header alone: opening one with libraw reads the whole file,
+    hundreds of megabytes for a pixel-shift DNG. Libraw's multipliers for a DNG are that tag's
+    inverse, so both give the same ratios."""
+    if path.suffix.lower() == ".dng":
+        try:
+            import tifffile
+            from negpy.infrastructure.loaders.rawpy_loader import _tag_floats   # rationals come as pairs
+            with tifffile.TiffFile(str(path)) as tif:
+                neutral = _tag_floats(tif.pages[0].tags.get("AsShotNeutral"))
+            if len(neutral) >= 3 and min(neutral[:3]) > 0:
+                return (neutral[1] / neutral[0], 1.0, neutral[1] / neutral[2])
+        except Exception:
+            pass                                  # not a tag we can read: libraw decides below
+    import rawpy
+    try:
+        with rawpy.imread(str(path)) as raw:
+            wb = [float(v) for v in raw.camera_whitebalance[:3]]
+    except Exception:
+        return None
+    if wb[1] > 0 and wb[0] > 0 and wb[2] > 0:
+        return (wb[0] / wb[1], 1.0, wb[2] / wb[1])
+    return None
+
+
 def roll_white_balance(paths: list[Path], progress=None) -> tuple | None:
     """One white balance for a roll's camera RAWs: the median of their as-shot ones (R, 1, B over
     green). None when the roll has no camera RAWs (a scanner's TIFFs carry their own balance).
-    `progress(done, total)` is called as it goes, with the files read so far."""
-    import rawpy
+    `progress(done, total)` is called as it goes, with the files read so far. Files are read
+    several at a time, on the threads that measure the roll."""
+    from concurrent.futures import as_completed
+    if progress:
+        progress(0, len(paths))
+    jobs = [_measure_pool().submit(_as_shot_white_balance, Path(p)) for p in paths]
     found = []
-    for i, p in enumerate(paths):
-        if progress:
-            progress(i, len(paths))
-        try:
-            with rawpy.imread(str(p)) as raw:
-                wb = [float(v) for v in raw.camera_whitebalance[:3]]
-        except Exception:
-            continue
-        if wb[1] > 0 and wb[0] > 0 and wb[2] > 0:
-            found.append((wb[0] / wb[1], 1.0, wb[2] / wb[1]))
+    try:
+        for done, job in enumerate(as_completed(jobs), 1):
+            if job.result() is not None:
+                found.append(job.result())
+            if progress:
+                progress(done, len(paths))
+    except BaseException:
+        for job in jobs:
+            job.cancel()
+        raise
     if not found:
         return None
     m = np.median(np.array(found), axis=0)
