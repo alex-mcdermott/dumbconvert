@@ -1492,6 +1492,9 @@ _MONTHS.update({k[:3]: v for k, v in list(_MONTHS.items())})
 def normalize_date(text: str) -> str | None:
     """A date typed any common way -> "YYYY-MM-DD" (or "YYYY-MM", "YYYY", plus " HH:MM" if given).
 
+    A time keeps its seconds and its offset from UTC when it has them ("2024-06-21 14:32:05+02:00",
+    as a geotagging app writes it): the export then has DateTimeOriginal and OffsetTimeOriginal.
+
     "" stays "" (no date); None means it was not understood. NegPy writes the result as
     EXIF DateTimeOriginal, the date Photos and Lightroom show as "taken". Numbers with the
     year last are read day first (21/06/2024), unless the first number cannot be a day's month
@@ -1503,9 +1506,13 @@ def normalize_date(text: str) -> str | None:
     if not t:
         return ""
     hm = ""
-    m = re.search(r"(?:\s|t|,)\s*(\d{1,2})[:.h](\d{2})(?::\d{2})?\s*$", t)      # a time at the end
-    if m and int(m.group(1)) < 24 and int(m.group(2)) < 60:
-        hm, t = f" {int(m.group(1)):02d}:{m.group(2)}", t[:m.start()].strip(" ,")
+    m = re.search(r"(?:\s|t|,)\s*(\d{1,2})[:.h](\d{2})(?::(\d{2}))?\s*(z|[+-]\d{2}:?\d{2})?\s*$", t)  # a time at the end
+    if m and int(m.group(1)) < 24 and int(m.group(2)) < 60 and int(m.group(3) or 0) < 60:
+        hm = f" {int(m.group(1)):02d}:{m.group(2)}" + (f":{m.group(3)}" if m.group(3) else "")
+        tz = m.group(4) or ""
+        if tz:                                          # +0200 / +02:00 / z -> "+02:00"
+            tz = "+00:00" if tz == "z" else f"{tz[:3]}:{tz[-2:]}"
+        hm, t = hm + tz, t[:m.start()].strip(" ,")
 
     def year4(y: str) -> int:
         y = int(y)
@@ -1574,6 +1581,14 @@ def parse_gps(text: str) -> tuple[float, float] | None:
     return lat, lon
 
 
+def _altitude(text: str) -> float | None:
+    """Metres above sea level ("" when not known)."""
+    try:
+        return float(text) if text else None
+    except ValueError:
+        return None
+
+
 def metadata_from_exif(f: dict, roll_name: str = "", frame: int | None = None):
     """NegPy MetadataConfig from a frame's EXIF fields (the keys of the Exif tab, plus the
     roll's push/pull). Empty fields are left out."""
@@ -1585,6 +1600,7 @@ def metadata_from_exif(f: dict, roll_name: str = "", frame: int | None = None):
               capture_date=text("capture_date"), location_city=text("location_city"),
               gps_latitude=(parse_gps(text("gps")) or (None, None))[0],
               gps_longitude=(parse_gps(text("gps")) or (None, None))[1],
+              gps_altitude=_altitude(text("gps_alt")) if parse_gps(text("gps")) else None,
               push_pull=int(f.get("push_pull") or 0), capture_roll=roll_name, capture_frame=frame)
     stock = stock_by_id(text("film_stock_id")) if text("film_stock_id") else None
     if stock:
