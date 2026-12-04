@@ -47,6 +47,7 @@ pub mod stitch;
 pub mod toning;
 pub mod transfer;
 pub mod warp;
+pub mod xtrans;
 pub mod zones;
 
 /// `f(dst[i], src[i])` for every i, in parallel blocks: a rayon task per element costs more than
@@ -104,5 +105,6 @@ fn negpy_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> 
     py::zones::register(m)?;
     py::pool::register(m)?;
     py::fade::register(m)?;
+    py::xtrans::register(m)?;
     py::jpeg::register(m)
 }

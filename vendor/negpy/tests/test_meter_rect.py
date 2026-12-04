@@ -171,3 +171,25 @@ def test_a_source_is_detected_once_across_renders_that_never_froze(monkeypatch):
         cfg = replace(cfg, exposure=replace(cfg.exposure, density=density))
         proc.run_pipeline(img, cfg, "meter-memo", render_size_ref=900.0, prefer_gpu=False)
     assert len(calls) == 1
+
+
+def _strip_with_holes() -> np.ndarray:
+    """A strip on bare light running off the top and bottom: sprocket holes along both long sides,
+    film base between them and the picture, the frame gaps dark beyond the strip's ends."""
+    rng = np.random.default_rng(1)
+    h, w = 600, 900
+    img = np.full((h, w, 3), 3e-4, np.float32)
+    img[:, 60:860] = (0.70, 0.45, 0.25)
+    for y0 in (8, 562):
+        for x0 in range(110, 820, 100):
+            img[y0 : y0 + 30, x0 : x0 + 40] = 1.0
+    yy, xx = np.mgrid[90:510, 140:780]
+    t = 0.15 + 0.5 * (xx - xx.min()) / np.ptp(xx) + 0.15 * np.sin(yy / 23.0)
+    img[90:510, 140:780] = _negative(t, rng)
+    return img
+
+
+def test_a_strip_with_sprocket_holes_meters_inside_the_gate():
+    x1, y1, x2, y2 = resolve_meter_rect(_strip_with_holes(), GeometryConfig(), 1600.0)
+    assert 140 / 900 <= x1 < x2 <= 780 / 900
+    assert abs(y1 - 90 / 600) < 0.01 and abs(y2 - 510 / 600) < 0.01

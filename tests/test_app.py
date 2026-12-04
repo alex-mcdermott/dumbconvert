@@ -8,7 +8,7 @@ import time
 import unittest
 
 import numpy as np
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QCompleter, QLabel
 
@@ -239,6 +239,105 @@ class CropTest(AppTestCase):
         win.set_crop_format("3:2")
         self.assertTrue(win.preview.crop_is_portrait())
 
+    def shape(self, pv):
+        return pv.crop.width() * pv._aspect / pv.crop.height()
+
+    def test_the_crop_opens_on_the_frames_own_shape(self):
+        win, st = self.auto_cropped()
+        pv = win.preview
+        shown = pv._aspect                              # the cropped picture, as it shows before editing
+        win.toggle_crop()
+        self.assertTrue(win.ratio_btns["Original"].isChecked(), "the crop did not open on Original")
+        self.assertFalse(win.ratio_btns["Free"].isChecked())
+        idle(win)                                       # the uncropped picture arrives: the frame stays put
+        x0, y0, x1, y1 = st.auto_rect
+        self.assertEqual(tuple(round(v, 4) for v in pv.crop.getCoords()), tuple(round(v, 4) for v in (x0, y0, x1, y1)))
+        self.assertAlmostEqual(self.shape(pv), shown, delta=shown * 0.01)
+        c = pv._crop_px()                               # pulling a corner keeps that shape
+        pv._grab, pv._grab_from, pv._grab_rect = "br", c.bottomRight(), QRectF(pv.crop)
+        pv._drag_crop(c.bottomRight() - QPointF(c.width() * 0.3, 0))
+        self.assertAlmostEqual(self.shape(pv), pv.ratio, places=4)
+        win.toggle_crop(apply=False)
+        idle(win)
+
+    def test_an_edge_pulls_on_its_own(self):
+        win = self.open_frame()
+        win.toggle_crop()
+        idle(win)
+        pv = win.preview
+        win.set_crop_format("Free")
+        pv.crop = QRectF(0.1, 0.1, 0.8, 0.8)
+        c = pv._crop_px()
+        mid = QPointF(c.center().x(), c.top())
+        self.assertEqual(pv._grip_at(mid), "t")
+        self.assertEqual(pv._grip_at(QPointF(c.right(), c.center().y())), "r")
+        self.assertEqual(pv._grip_at(c.topLeft()), "tl", "the corner gave way to an edge")
+        pv._grab, pv._grab_from, pv._grab_rect = "t", mid, QRectF(pv.crop)
+        pv._drag_crop(QPointF(mid.x(), c.top() + c.height() * 0.25))
+        self.assertAlmostEqual(pv.crop.top(), 0.3, places=3)
+        self.assertAlmostEqual(pv.crop.bottom(), 0.9, places=4)
+        self.assertAlmostEqual(pv.crop.left(), 0.1, places=4)
+        self.assertAlmostEqual(pv.crop.right(), 0.9, places=4)
+        win.set_crop_format("3:2")                      # a held shape: the other side follows, about its middle
+        start = QRectF(pv.crop)
+        c = pv._crop_px()
+        pv._grab, pv._grab_from, pv._grab_rect = "r", QPointF(c.right(), c.center().y()), QRectF(start)
+        pv._drag_crop(QPointF(c.right() - c.width() * 0.2, c.center().y()))
+        self.assertAlmostEqual(self.shape(pv), 1.5, places=3)
+        self.assertAlmostEqual(pv.crop.left(), start.left(), places=4)
+        self.assertAlmostEqual(pv.crop.center().y(), start.center().y(), places=4)
+        win.toggle_crop(apply=False)
+        idle(win)
+
+    def test_the_border_shows_around_the_crop_and_o_still_works(self):
+        app.set_pref("border", True)
+        win = self.open_frame()
+        win.toggle_crop()
+        idle(win)
+        pv = win.preview
+        self.assertGreater(pv.border_whole, 0, "no white border while cropping")
+        sc = next(s for s in win._shortcuts if s.property("aid") == "border")
+        self.assertTrue(sc.isEnabled(), "O is off while cropping")
+        sc.activated.emit()
+        self.assertFalse(app.pref("border"))
+        self.assertEqual(pv.border_whole, 0)
+        sc.activated.emit()
+        self.assertGreater(pv.border_whole, 0)
+        win.toggle_crop(apply=False)
+        idle(win)
+
+    def test_turning_and_flipping_while_cropping(self):
+        win = self.open_frame()
+        st = win.current.settings
+        win.toggle_crop()
+        idle(win)
+        pv = win.preview
+        win.set_crop_format("Free")
+        pv.crop = QRectF(0.1, 0.2, 0.5, 0.3)
+        win.crop_turn_btns[0].click()                   # rotate left: the frame turns with the picture
+        idle(win)
+        self.assertTrue(pv.crop_mode, "turning left the crop")
+        self.assertEqual(st.rotation, 1)
+        self.assertEqual(tuple(round(v, 4) for v in pv.crop.getCoords()), (0.2, 0.4, 0.5, 0.9))
+        win.crop_turn_btns[1].click()                   # flip
+        idle(win)
+        self.assertTrue(st.mirror)
+        self.assertEqual(tuple(round(v, 4) for v in pv.crop.getCoords()), (0.5, 0.4, 0.8, 0.9))
+        win.toggle_crop(apply=True)
+        idle(win)
+        self.assertEqual(tuple(round(v, 4) for v in st.crop), (0.5, 0.4, 0.8, 0.9))
+        win.undo()                                      # the crop, then the flip, then the turn come back off
+        win.undo()
+        win.undo()
+        idle(win)
+        st = win.current.settings                       # undo puts back a copy of the settings
+        self.assertEqual((st.rotation, st.mirror, st.crop), (0, False, None))
+        win.redo()
+        win.redo()
+        idle(win)
+        st = win.current.settings
+        self.assertEqual((st.rotation, st.mirror), (1, True))
+
     def test_format_picked_before_the_picture_arrives_gets_its_shape(self):
         win = self.open_frame()
         win.toggle_crop()
@@ -270,6 +369,39 @@ class PreviewTest(AppTestCase):
         self.assertNotIn("Fd", seq, f"sharp then soft again while dragging: {seq}")
         self.assertTrue(seq.endswith("F"), "no sharp picture once the slider stopped")
 
+    def type_into(self, win, widget, at, text, key=Qt.Key_Return, owner=None):
+        QTest.mouseClick(widget, Qt.LeftButton, pos=at)
+        edit = (owner or widget).findChild(app.NumberEdit)
+        self.assertIsNotNone(edit, "clicking the number did not open it for typing")
+        edit.selectAll()
+        QTest.keyClicks(edit, text)
+        QTest.keyClick(edit, key)
+        idle(win)
+
+    def test_a_number_can_be_typed(self):
+        win = self.open_frame()
+        fader = win.steppers["density"]
+        lbl = fader.value_lbl
+        self.type_into(win, lbl, lbl.rect().center(), "+3", owner=fader)
+        self.assertEqual(fader.number(), 3)
+        self.assertAlmostEqual(win.current.settings.density, fader.origin + 3 * fader.step)
+        self.type_into(win, lbl, lbl.rect().center(), "7", key=Qt.Key_Escape, owner=fader)    # Esc: nothing changes
+        self.assertEqual(fader.number(), 3)
+        sharpen = win.sliders["sharpen"]
+        win.more_btn.setChecked(True)
+        idle(win)
+        self.type_into(win, sharpen, QPoint(sharpen.width() - 10, sharpen.height() // 2), "40")
+        self.assertEqual(sharpen.number(), 40)
+        self.assertAlmostEqual(win.current.settings.sharpen, sharpen.value())
+        self.type_into(win, sharpen, QPoint(sharpen.width() - 10, sharpen.height() // 2), "lots")   # not a number
+        self.assertEqual(sharpen.number(), 40)
+        win._history_timer.stop()
+        win._commit_history()
+        win.undo()                                      # a typed number is an undo step like a drag
+        idle(win)
+        self.assertNotEqual(sharpen.number(), 40, "undo did not take the typed number back")
+        self.assertAlmostEqual(win.current.settings.density, fader.origin + 3 * fader.step)
+
     def test_colour_noise_hidden_for_bw(self):
         win = self.open_frame()
         st = win.current.settings
@@ -296,6 +428,49 @@ class HealInWindowTest(AppTestCase):
         after = shown_picture(win)
         h, w = before.shape[:2]
         self.assertGreater(abs(int(after[int(y * h), int(x * w)].max()) - int(before[int(y * h), int(x * w)].max())), 30)
+
+
+    def test_the_brush_is_the_size_it_heals_at_any_zoom(self):
+        win = self.open_frame()
+        win.toggle_heal()
+        idle(win)
+        self.assertTrue(win._uv_ready())
+        pv = win.preview
+        share = win._brush_radius_px(win.heal_size)
+        fit = pv.image_rect()
+        a = app.engine.source_aspect(win.current.path)
+        long_px = max(fit.width(), fit.height())       # the whole scan shows: its long edge is the picture's
+        self.assertAlmostEqual(share * fit.width(), win.heal_size / 1600 * long_px / 2, delta=1.0)
+        self.assertGreater(a, 0)
+        pv.zoom_at(3.0)
+        idle(win)
+        self.assertAlmostEqual(pv.brush_px * pv.view_rect().width(), 3.0 * share * fit.width(), delta=2.0,
+                               msg="the brush did not grow with the zoom")
+        win.rotate(+1)                                 # a turned frame: the same heal, the same size on screen
+        idle(win)
+        win._refresh_heal_marks()
+        idle(win)
+        fit = pv.image_rect()
+        self.assertAlmostEqual(win._brush_radius_px(win.heal_size) * fit.width(),
+                               win.heal_size / 1600 * max(fit.width(), fit.height()) / 2, delta=1.0)
+
+    def test_a_click_waiting_for_the_map_stays_on_its_own_frame(self):
+        self.win = win = window()
+        win.add_rolls([test_roll(2)])
+        idle(win)
+        win.toggle_heal()
+        win._uv = None                                 # the map is not there yet
+        win._uv_busy = True                            # ...and on its way
+        first = win.current
+        win.on_heal_click(QPointF(0.5, 0.5))
+        win.toggle_heal()                              # off and on another frame: a new session
+        win.grid.setCurrentRow(1)
+        idle(win)
+        win._heal_queue.append((first, QPointF(0.4, 0.4)))   # a stale click from the first frame
+        win._uv_busy = False
+        win.toggle_heal()
+        idle(win)
+        self.assertEqual(win.photos[1].settings.heal_spots, (), "a click from another frame healed this one")
 
 
 class SelectionTest(AppTestCase):
@@ -442,17 +617,18 @@ class ExportScopeTest(AppTestCase):
         self.assertEqual(items, ["All groups", "Current group", "Selected (3)"])
         self.assertEqual(current, "Selected (3)")
 
-    def test_one_frame_is_not_a_selection(self):
+    def test_one_selected_frame_can_be_exported_alone(self):
         self.open_roll(4)
         self.select([1])
         items, current = self.shown()
-        self.assertEqual(items, ["All groups", "Current group"])
+        self.assertEqual(items, ["All groups", "Current group", "This frame"])
+        self.assertEqual(current, "All groups", "one frame being looked at is not a choice to export it alone")
 
     def test_export_selected_from_the_filmstrip(self):
         self.open_roll(4)
         self.select([2])
         items, current = self.shown(selected_only=True)
-        self.assertEqual(current, "Selected (1)")
+        self.assertEqual(current, "This frame")
 
 
 class BatchEditTest(AppTestCase):
@@ -1365,6 +1541,105 @@ class SharpFullViewTest(AppTestCase):
         pv.loading = False
         del pv.devicePixelRatioF
 
+    def test_resting_on_a_frame_renders_it_ahead(self):
+        import support
+        from simpleneg import engine
+        folder = support.TMP / "Ahead scans"
+        folder.mkdir(exist_ok=True)
+        for i in range(2):
+            support.negative(folder / f"ahead{i}.tif", size=(2400, 3600), exposure=1.0 + 0.2 * i, dust=False)
+        win = self.win = window(1440, 900)
+        win._prefetch_timer.setInterval(50)
+        backgrounds = []
+        real_full = engine.preview_full
+        engine.preview_full = lambda *a, **kw: (backgrounds.append(kw.get("background")), real_full(*a, **kw))[1]
+        try:
+            win.add_rolls([folder])
+            idle(win)
+            self.assertTrue(self.wait_for(lambda: win.group.analyzed and not win._hires_busy
+                                          and win._settings_key(win.current) in win._detail, 60),
+                            f"resting on the frame rendered nothing ahead: analyzed={win.group.analyzed} "
+                            f"busy={win._hires_busy} kept={len(win._detail)} calls={backgrounds} "
+                            f"view={win.view_mode} timer={win._prefetch_timer.isActive()} "
+                            f"vintage={app.THEME} prefs auto_crop={app.pref('auto_crop_new')}")
+            self.assertTrue(backgrounds and all(backgrounds), "the render ahead was not on the background cores")
+            ahead = len(backgrounds)
+            self.assertFalse(win.preview.loading, "a render ahead showed the loader")
+            win.preview.zoom_at(4.0)                      # the zoom finds it ready
+            self.assertIsNotNone(win.preview.hires)
+            self.assertEqual(len(backgrounds), ahead, "the zoom rendered again")
+            for i in range(win.DETAIL_KEEP + 2):          # only a few are kept
+                win._keep_detail(("x", i), win.preview.hires)
+            self.assertEqual(len(win._detail), win.DETAIL_KEEP)
+        finally:
+            engine.preview_full = real_full
+
+    def test_a_zoomed_photo_drags_freely(self):
+        win = self.win = window(1440, 900)
+        win.add_frames([test_file()])
+        idle(win)
+        pv = win.preview
+        pv.zoom_at(3.0)
+        mid = app.QRectF(pv.rect()).center()
+        pv.pan_by(10000, 10000)                         # far down-right: the top-left corner comes to the middle
+        v = pv.view_rect()
+        self.assertAlmostEqual(v.left(), mid.x(), delta=1.0, msg="the corner stuck to the window's edge")
+        self.assertAlmostEqual(v.top(), mid.y(), delta=1.0)
+        pv.pan_by(-20000, -20000)                       # and the bottom-right corner, the other way
+        v = pv.view_rect()
+        self.assertAlmostEqual(v.right(), mid.x(), delta=1.0)
+        self.assertAlmostEqual(v.bottom(), mid.y(), delta=1.0)
+        pv.pan_by(500, 300)                             # no dead zone: a drag back moves it at once
+        self.assertAlmostEqual(pv.view_rect().right(), mid.x() + 500, delta=1.0)
+
+    def test_zooming_in_again_reuses_the_full_resolution_picture(self):
+        import support
+        from simpleneg import engine
+        folder = support.TMP / "Zoom scans"
+        folder.mkdir(exist_ok=True)
+        for i in range(2):
+            support.negative(folder / f"zoom{i}.tif", size=(2400, 3600), exposure=1.0 + 0.2 * i, dust=False)
+        win = self.win = window(1440, 900)
+        win.add_rolls([folder])
+        idle(win)
+        pv = win.preview
+        calls, released = [], []
+        win._prefetch_timer.timeout.disconnect()          # no render ahead: this counts the zoom's own
+        real_full, real_release = engine.preview_full, engine.release_cache
+        engine.preview_full = lambda *a, **kw: (calls.append(a), real_full(*a, **kw))[1]
+        engine.release_cache = lambda: (released.append(1), real_release())[1]
+        try:
+            pv.zoom_at(4.0)
+            self.assertTrue(self.wait_for(lambda: pv.hires is not None), "zooming in never got the detail")
+            detail = pv.hires.cacheKey()
+            pv.reset_zoom()                               # back to fit: off screen, but kept
+            self.assertIsNone(pv.hires)
+            pv.zoom_at(4.0)
+            self.assertIsNotNone(pv.hires, "zooming in again waited for a new render")
+            self.assertEqual(pv.hires.cacheKey(), detail)
+            self.assertEqual(len(calls), 1, "zooming in again rendered from scratch")
+            self.assertFalse(released, "the decoded scan was freed while staying on the frame")
+            pv.reset_zoom()
+            win.nudge("density", 2)                       # an edit: the kept picture is out of date
+            idle(win)
+            pv.zoom_at(4.0)
+            self.assertIsNone(pv.hires, "an out-of-date picture showed after an edit")
+            self.assertTrue(self.wait_for(lambda: pv.hires is not None and win._hires_key == win._settings_key(win.current)))
+            self.assertEqual(len(calls), 2)
+            pv.reset_zoom()
+            first = win._settings_key(win.current)
+            win.grid.setCurrentRow(1)                     # another frame: the decode is freed, the picture kept
+            idle(win)
+            self.assertIn(first, win._detail, "the last frame's full-resolution picture was thrown away")
+            self.assertTrue(self.wait_for(lambda: released), "the last frame's decode was never freed")
+            win.grid.setCurrentRow(0)                     # back again: its picture shows at once
+            idle(win)
+            pv.zoom_at(4.0)
+            self.assertIsNotNone(pv.hires, "going back to a frame rendered it again")
+            self.assertEqual(len(calls), 2)
+        finally:
+            engine.preview_full, engine.release_cache = real_full, real_release
+
 
 class RollWhiteBalanceTest(AppTestCase):
     def test_every_frame_of_a_roll_decodes_on_the_rolls_white_balance(self):
@@ -1392,8 +1667,13 @@ class TopRowAndAccentTest(AppTestCase):
                          "the tab bar is not as wide as the rolls column")
         self.assertIs(win.save_btn.parent(), win.tab_plate, "the save icon is not part of the tab bar")
         self.assertEqual(win.export_wrap.width(), win.right_stack.width())
-        self.assertEqual(x(win.export_btn), x(win.right_stack) + 11, "Export does not start at the panels' edge")
-        self.assertEqual(x(win.export_more) + win.export_more.width(), x(win.right_stack) + win.right_stack.width() - 21)
+        panels = [p for p in win.right_stack.widget(0).widget().findChildren(app.QFrame) if p.objectName() == "panel"]
+        edge_l, edge_r = x(panels[0]), x(panels[0]) + panels[0].width()
+        self.assertEqual(x(win.export_btn), edge_l, "Export does not start at the panels' edge")
+        self.assertEqual(x(win.export_more) + win.export_more.width(), edge_r, "Export does not end at the panels' edge")
+        self.assertEqual(win.width() - edge_r, x(win.left), "the right column's margin differs from the left's")
+        self.assertEqual(edge_l - (x(win.stack) + win.stack.width()), x(win.stack) - (x(win.left) + win.left.width()),
+                         "the gaps either side of the photo differ")
         centre = x(win.title_box) + win.title_box.width() / 2
         photo = x(win.stack) + win.stack.width() / 2
         self.assertLess(abs(centre - photo), 2, "the file name is not over the photo")
@@ -1646,6 +1926,20 @@ class SessionSaveTest(AppTestCase):
         other.offer_restore(ask=lambda text, detail: False)
         self.assertEqual(other.all_photos(), [])
 
+    def test_a_restored_auto_crop_from_an_older_detection_is_found_again(self):
+        import json
+        win = self.opened("Old auto crop")
+        win.save_session()
+        data = json.loads(win._session_path().read_text())
+        settings = data["groups"][0]["photos"][0]["settings"]
+        settings.update(auto_crop=True, auto_rect=[0.1, 0.1, 0.9, 0.9], auto_key="0|0|0|0.0|0.0|0.0|Free|image|1.0")
+        win._session_path().write_text(json.dumps(data))
+        fresh = window(1440, 900)
+        fresh.offer_restore(ask=lambda text, detail: True)
+        st = fresh.all_photos()[0].settings
+        self.assertTrue(st.auto_crop)
+        self.assertTrue(st.auto_rect is None or app.engine.auto_crop_current(st), "an old detection's crop was kept")
+
     def test_nothing_saved_means_no_question(self):
         win = window(1440, 900)
         win.offer_restore(ask=lambda text, detail: self.fail("asked with nothing saved"))
@@ -1670,6 +1964,11 @@ class SessionSaveTest(AppTestCase):
         self.assertIn("did not quit normally", asked[0])
         self.assertAlmostEqual(fresh.photos[0].settings.density, crashed_density)
         self.assertTrue(fresh.session_dirty(), "the work since the save is not saved yet")
+        declined = []
+        other = window(1440, 900)                     # Start Fresh on the crash: no second question
+        other.offer_restore(ask=lambda text, detail: declined.append(text) or False)
+        self.assertEqual(len(declined), 1, "Start Fresh was followed by another restore question")
+        self.assertEqual(other.all_photos(), [])
 
 
 class LightSettingTest(AppTestCase):
@@ -1956,10 +2255,149 @@ class SwitchTest(AppTestCase):
         self.assertEqual(sw._pos, 0.0, "the knob stayed on the On side")
         sw.close()
 
+    def test_every_setting_says_what_it_does_on_one_line(self):
+        win = self.win = window()
+        win.set_flat(str(support.TMP / "a-very-long-flat-field-photo-name-from-the-camera.tif"))
+        win.set_tab(3)
+        idle(win)
+        abouts = [w for w in win.settings_page.findChildren(QLabel) if w.property("settingAbout")]
+        self.assertGreaterEqual(len(abouts), 10)
+        for a in abouts:
+            self.assertFalse(a.wordWrap())
+            self.assertLessEqual(a.fontMetrics().horizontalAdvance(a.text()), a.width(), f"cut off: {a.text()!r}")
+            self.assertLess(len(a.text()), 45, f"too long for one short line: {a.text()!r}")
+        win.set_flat(None)
+
     def test_settings_use_switches(self):
         self.win = window()
         for b in (self.win.pref_pro, self.win.pref_border, self.win.pref_gpu, self.win.pref_warnings, self.win.pref_autocrop):
             self.assertIsInstance(b, app.Switch)
+
+
+class WheelTest(AppTestCase):
+    """Hover a slider and scroll: it follows the fingers, a step per steady amount of movement."""
+
+    @staticmethod
+    def swipe(widget, dx=0, dy=0, inverted=False, events=1):
+        from PySide6.QtGui import QWheelEvent
+        for _ in range(events):
+            e = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(dx, dy), QPoint(dx * 3, dy * 3),
+                            Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, inverted)
+            QApplication.sendEvent(widget, e)
+
+    def test_faders_follow_the_fingers_gently(self):
+        win = self.open_frame()
+        fader = win.steppers["density"]
+        self.swipe(fader.track, dy=4, events=5)         # 20 px: not yet a step
+        self.assertEqual(fader.steps(), 0, "a small swipe already moved the fader")
+        self.swipe(fader.track, dy=4, events=7)         # 48 px in all: two steps
+        self.assertEqual(fader.steps(), 2)
+        self.swipe(fader.track, dy=24, inverted=True, events=2)   # natural scrolling: the fingers went down
+        self.assertEqual(fader.steps(), 0, "natural scrolling moved the fader the wrong way")
+        self.swipe(fader.track, dx=-48)                 # sideways: not this fader's direction
+        self.assertEqual(fader.steps(), 0)
+
+    def test_a_horizontal_slider_follows_a_sideways_swipe(self):
+        win = self.open_frame()
+        win.more_btn.setChecked(True)
+        idle(win)
+        s = win.sliders["sharpen"]
+        start = s.value()
+        self.swipe(s, dx=-48)                           # Qt's + is left: this is the fingers to the right
+        self.assertAlmostEqual(s.value(), round(start + 2 * s.step, 2))
+        self.assertAlmostEqual(win.current.settings.sharpen, s.value())
+        self.swipe(s, dy=-100)                          # a vertical swipe scrolls the panel instead
+        self.assertAlmostEqual(s.value(), round(start + 2 * s.step, 2), msg="a vertical swipe moved the slider")
+
+
+class GridViewTest(AppTestCase):
+    """The bottom bar's view switch: Grid shows the whole roll where the photo was, sharing the strip's selection."""
+
+    def test_grid_shows_the_roll_and_edits_its_selection(self):
+        win = self.open_roll(4)
+        self.assertTrue(win.view_btns["grid"].isEnabled())
+        win.view_btns["grid"].click()
+        idle(win)
+        self.assertEqual(win.view_mode, "grid")
+        self.assertIs(win.stack.currentWidget(), win.gallery)
+        self.assertFalse(win.grid.isVisible(), "the filmstrip stayed under the grid")
+        self.assertFalse(win.toolbar.isVisible(), "the photo's toolbar showed over the grid")
+        self.assertTrue(win.grid_size.isVisible())
+        model = win.gallery.model()
+        self.assertEqual(model.rowCount(), len(win.photos))
+        self.assertGreaterEqual(len(win.photos), 3)
+        self.assertIsInstance(model.index(0, 0).data(Qt.UserRole), app.QPixmap, "no grid-sized picture")
+        win.gallery.setCurrentIndex(model.index(2, 0))  # picking a frame in the grid picks it everywhere
+        idle(win)
+        self.assertIs(win.current, win.photos[2])
+        win.nudge("density", 2)                         # the panels edit what is selected in the grid
+        idle(win)
+        self.assertGreater(win.photos[2].settings.density, win.photos[1].settings.density)
+        rect = win.gallery.visualRect(model.index(1, 0))
+        QTest.mouseClick(win.gallery.viewport(), Qt.LeftButton, pos=rect.center())    # a real double-click: press first
+        QTest.mouseDClick(win.gallery.viewport(), Qt.LeftButton, pos=rect.center())
+        idle(win)
+        self.assertEqual(win.view_mode, "strip", "a double-click did not open the frame")
+        self.assertIs(win.current, win.photos[1])
+        self.assertTrue(win.grid.isVisible())
+        self.assertIs(win.stack.currentWidget(), win.preview)
+
+    def test_photo_tools_open_the_photo_and_size_follows_the_slider(self):
+        win = self.open_roll(3)
+        win.set_view("grid")
+        idle(win)
+        small = win.gallery.gridSize().width()
+        win.grid_size.setValue(app.GRID_CELL[1])
+        self.assertGreater(win.gallery.gridSize().width(), small)
+        win.toggle_crop()                               # cropping needs the photo: Grid steps aside
+        self.assertEqual(win.view_mode, "strip")
+        self.assertTrue(win.preview.crop_mode)
+        win.toggle_crop(apply=False)
+        win.set_view("grid")
+        for g in list(win.groups):                      # nothing open: back to the first screen, Strip
+            win.remove_group(g)
+        idle(win)
+        self.assertEqual(win.view_mode, "strip")
+        self.assertFalse(win.view_btns["grid"].isEnabled())
+
+    def test_grid_needs_a_roll(self):
+        win = self.win = window()
+        self.assertFalse(win.view_btns["grid"].isEnabled())
+        win.set_view("grid")
+        self.assertEqual(win.view_mode, "strip")
+
+
+class VintageThemeTest(AppTestCase):
+    """Settings › Vintage theme: the whole look changes, nothing moves, and turning it off brings the app's own back."""
+
+    def tearDown(self):
+        app.set_pref("vintage", False)
+        app.apply_theme(False)
+        super().tearDown()
+
+    def test_the_theme_changes_the_look_and_comes_back(self):
+        win = self.open_roll(2)
+        before = dict(app.COLORS)
+        place = win.export_wrap.geometry(), win.right_stack.geometry(), win.grid.geometry()
+        win.pref_vintage.setChecked(True)
+        idle(win)
+        self.assertEqual(app.THEME, "vintage")
+        self.assertEqual(app.COLORS["bg"], "#0b6670")      # the Frontier teal frame
+        self.assertIn("#f2ec8c", QApplication.instance().styleSheet())   # its pale yellow selection
+        self.assertIn("border-radius: 0px", QApplication.instance().styleSheet())
+        self.assertNotIn("border-radius: 6px", QApplication.instance().styleSheet())
+        self.assertFalse(win.accent_picker.isEnabled(), "the accent stayed choosable in the vintage theme")
+        now = win.export_wrap.geometry(), win.right_stack.geometry(), win.grid.geometry()
+        for a, b in zip(now, place):                    # the smaller type may shift a row by a pixel or two
+            for u, v in zip(a.getCoords(), b.getCoords()):
+                self.assertLessEqual(abs(u - v), 4, f"a control moved: {b} -> {a}")
+        win.preview.grab()                              # every painted widget draws in the theme
+        win.steppers["density"].grab()
+        win.pref_vintage.setChecked(False)
+        idle(win)
+        self.assertEqual(app.THEME, "dark")
+        self.assertEqual(app.COLORS, before, "turning the theme off did not bring the app's own colours back")
+        self.assertTrue(win.accent_picker.isEnabled())
 
 
 class LogTest(unittest.TestCase):

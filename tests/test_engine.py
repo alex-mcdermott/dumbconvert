@@ -110,7 +110,9 @@ class AutoCropTest(unittest.TestCase):
                 x0, y0, x1, y1 = engine.find_auto_crop(f, st)[0]
                 self.assertGreaterEqual(min(x0, y0), 0.065, f"the rebate is still in the crop: {x0:.3f}, {y0:.3f}")
                 self.assertLessEqual(max(x1, y1), 0.935, f"the rebate is still in the crop: {x1:.3f}, {y1:.3f}")
-                self.assertGreater(min(x1 - x0, y1 - y0), 0.8, "cut into the picture")
+                # a frame tilted in the scan (straightened by 1.5 degrees here) is cropped inside its tilted edges
+                least = 0.78 if st.fine_rotation else 0.8
+                self.assertGreater(min(x1 - x0, y1 - y0), least, "cut into the picture")
 
     def test_a_film_with_no_rebate_is_not_cut_into(self):
         x0, y0, x1, y1 = engine.find_auto_crop(test_file(border=False), engine.Settings())[0]
@@ -130,6 +132,12 @@ class AutoCropTest(unittest.TestCase):
                 setattr(turned, k, v)
             with self.subTest(change=change):
                 self.assertNotEqual(engine.auto_crop_key(turned), self.st.auto_key)
+
+    def test_a_crop_found_by_an_older_detection_is_not_current(self):
+        self.assertTrue(engine.auto_crop_current(self.st))
+        old = self.st.copy()
+        old.auto_key = old.auto_key.removeprefix(engine.AUTO_CROP_VERSION)
+        self.assertFalse(engine.auto_crop_current(old))
 
     def test_export_matches_the_preview(self):
         out = engine.export(self.f, TMP / "export", self.st, engine.ExportOptions())
@@ -156,9 +164,9 @@ class RollTest(unittest.TestCase):
         files = [negative(TMP / "bracket" / f"f{i}.tif", exposure=2 ** s, dust=False) for i, s in enumerate(self.STOPS)]
         # The test negatives have no dye crosstalk, so unmixing them would add an error of its own
         # that grows with exposure: this test is about the roll's colour, so it is left off.
-        floors, ceils, slope, outliers, axis = engine.analyze_roll([(f, engine.Settings(crosstalk=0.0)) for f in files])
+        per_frame, outliers, axis = engine.analyze_roll([(f, engine.Settings(crosstalk=0.0)) for f in files])
         self.assertFalse(any(outliers), "frames of a bracket were taken for outliers")
-        for f, stop in zip(files, self.STOPS):
+        for f, stop, (floors, ceils, slope, _trust) in zip(files, self.STOPS, per_frame):
             st = engine.Settings(crosstalk=0.0, roll_floors=floors, roll_ceils=ceils, roll_slope=slope, roll_axis=axis)
             with self.subTest(stop=stop):
                 cast = self.grey(render(f, st, 900))
@@ -446,7 +454,7 @@ class PrintLookTest(unittest.TestCase):
             self.assertEqual(looks[0], ("neutral", "None"))
             base = engine.preview(f, engine.Settings(grayscale=grayscale, paper="neutral"), 300).astype(float)
             for key, name in looks[1:]:
-                st = engine.Settings(grayscale=grayscale, paper=key)
+                st = engine.Settings(grayscale=grayscale, paper=key, stock="Kodak Gold 200")
                 cpu = engine.preview(f, st, 300).astype(float)
                 gpu = engine.preview(f, st, 300, gpu=True).astype(float)
                 with self.subTest(look=name, bw=grayscale):
@@ -496,8 +504,8 @@ class LabPrintTest(unittest.TestCase):
         self.assertNotIn(engine.LAB_PRINT, dict(engine.print_looks(True)), "a colour look offered for B&W film")
 
     def test_it_turns_the_mixer_and_none_takes_it_off(self):
-        lab = engine.to_config(engine.Settings())
-        none = engine.to_config(engine.Settings(paper="neutral"))
+        lab = engine.to_config(engine.Settings(stock="Other colour negative"))
+        none = engine.to_config(engine.Settings(paper="neutral", stock="Other colour negative"))
         self.assertEqual(lab.exposure.paper_profile, "neutral", "Lab print is not a NegPy paper")
         self.assertEqual(none.lab.hsl_hue, (0.0,) * 8)
         hue, sat = engine.print_character("Generic C41")
@@ -506,8 +514,20 @@ class LabPrintTest(unittest.TestCase):
         self.assertLess(hue[2], -0.2, "yellows do not turn toward amber")
         self.assertLess(sat[3], -0.15, "greens are not quieter")
 
+    def test_with_no_film_chosen_there_is_no_look(self):
+        straight = engine.to_config(engine.Settings()).lab
+        self.assertEqual(straight.hsl_hue, (0.0,) * 8, "a look was given to a roll with no film chosen")
+        st = engine.Settings()
+        gold = next(d for d in engine.film_stocks() if d["displayName"] == "Kodak Gold 200")
+        engine.settings_for_stock(st, gold)
+        self.assertEqual(st.stock, "Kodak Gold 200")
+        self.assertNotEqual(engine.to_config(st).lab.hsl_hue, (0.0,) * 8, "choosing the film brought no look")
+        engine.settings_for_stock(st, None)
+        self.assertEqual(st.stock, "", "clearing the film kept its look")
+
     def test_the_photos_own_mixer_goes_on_top(self):
-        own = engine.Settings(hsl_hue=(0.0, 0.0, 0.5, 0, 0, 0, 0, 0), hsl_saturation=(0.0, 0.0, 0.0, -1.0, 0, 0, 0, 0))
+        own = engine.Settings(hsl_hue=(0.0, 0.0, 0.5, 0, 0, 0, 0, 0), hsl_saturation=(0.0, 0.0, 0.0, -1.0, 0, 0, 0, 0),
+                              stock="Other colour negative")
         cfg = engine.to_config(own).lab
         hue, sat = engine.print_character(own.film)
         self.assertAlmostEqual(cfg.hsl_hue[2], 0.5 + hue[2])
@@ -538,10 +558,10 @@ class LabPrintTest(unittest.TestCase):
 
     def test_it_changes_colour_film_only(self):
         f = test_file(dust=False)
-        lab = engine.preview(f, engine.Settings(), 300).astype(float)
-        none = engine.preview(f, engine.Settings(paper="neutral"), 300).astype(float)
+        lab = engine.preview(f, engine.Settings(stock="Kodak Gold 200"), 300).astype(float)
+        none = engine.preview(f, engine.Settings(paper="neutral", stock="Kodak Gold 200"), 300).astype(float)
         self.assertGreater(np.abs(lab - none).mean(), 0.5, "Lab print did nothing")
-        gpu = engine.preview(f, engine.Settings(), 300, gpu=True).astype(float)
+        gpu = engine.preview(f, engine.Settings(stock="Kodak Gold 200"), 300, gpu=True).astype(float)
         self.assertLess(np.abs(gpu - lab).mean(), 1.0, "the card and the CPU disagree")
         bw = engine.preview(f, engine.Settings(grayscale=True), 300)
         np.testing.assert_array_equal(bw, engine.preview(f, engine.Settings(grayscale=True, paper="neutral"), 300))
@@ -573,9 +593,9 @@ class RollColourTest(unittest.TestCase):
                 out.append(np.hypot(*ab.reshape(-1, 2).mean(0)))
             return float(np.mean(out))
 
-        floors, ceils, slope, outliers, axis = engine.analyze_roll([(f, engine.Settings()) for f in files])
+        per_frame, outliers, axis = engine.analyze_roll([(f, engine.Settings()) for f in files])
         self.assertFalse(any(outliers), "brackets of one film, scanned alike, flagged as outliers")
-        for s, f in zip(stops, files):
+        for s, f, (floors, ceils, slope, _trust) in zip(stops, files, per_frame):
             own = grey_error(f, engine.Settings())
             roll = grey_error(f, engine.Settings(roll_floors=floors, roll_ceils=ceils, roll_slope=slope, roll_axis=axis))
             with self.subTest(stops=s):

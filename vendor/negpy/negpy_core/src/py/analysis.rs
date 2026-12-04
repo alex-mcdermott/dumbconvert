@@ -207,6 +207,41 @@ fn trim_film_edges(
     }))
 }
 
+/// `_trim_base_sliver(lum, roi)`.
+#[pyfunction]
+fn trim_base_sliver(
+    py: Python<'_>,
+    lum: PyReadonlyArrayDyn<'_, f32>,
+    roi: (i64, i64, i64, i64),
+) -> PyResult<(i64, i64, i64, i64)> {
+    let [h, w] = lum.shape()[..] else {
+        return Err(PyValueError::new_err("trim_base_sliver needs a 2-D array"));
+    };
+    let data = slice(&lum)?;
+    Ok(super::detach(py, data.len(), || {
+        analysis::trim_base_sliver(data, h, w, roi)
+    }))
+}
+
+/// `_snap_strip_to_gate(lum, film_roi, roi)`.
+#[pyfunction]
+fn snap_strip_to_gate(
+    py: Python<'_>,
+    lum: PyReadonlyArrayDyn<'_, f32>,
+    film_roi: (i64, i64, i64, i64),
+    roi: (i64, i64, i64, i64),
+) -> PyResult<(i64, i64, i64, i64)> {
+    let [h, w] = lum.shape()[..] else {
+        return Err(PyValueError::new_err(
+            "snap_strip_to_gate needs a 2-D array",
+        ));
+    };
+    let data = slice(&lum)?;
+    Ok(super::detach(py, data.len(), || {
+        analysis::snap_strip_to_gate(data, h, w, film_roi, roi)
+    }))
+}
+
 /// `measure_film_border(lum, film_roi)`: (top, bottom, left, right) border fractions.
 #[pyfunction]
 fn measure_film_border(
@@ -908,6 +943,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(walk_border_depth, m)?)?;
     m.add_function(wrap_pyfunction!(measure_film_edges, m)?)?;
     m.add_function(wrap_pyfunction!(trim_film_edges, m)?)?;
+    m.add_function(wrap_pyfunction!(trim_base_sliver, m)?)?;
+    m.add_function(wrap_pyfunction!(snap_strip_to_gate, m)?)?;
     m.add_function(wrap_pyfunction!(measure_film_border, m)?)?;
     m.add_function(wrap_pyfunction!(roi_from_measured_border, m)?)?;
     m.add_function(wrap_pyfunction!(smooth_signal, m)?)?;

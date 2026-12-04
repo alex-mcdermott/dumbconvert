@@ -928,6 +928,91 @@ def pool_dye_slopes(floors: np.ndarray, ceils: np.ndarray) -> tuple[LogNegativeB
     )
 
 
+# Frames a local baseline pools: a frame reads the roll's colour from the frames nearest it in
+# exposure, because across a long exposure range a dye layer's colour does not follow one line.
+LOCAL_POOL_FRAMES = 11
+
+
+def local_dye_baselines(floors: np.ndarray, ceils: np.ndarray) -> tuple[list[tuple[LogNegativeBounds, tuple]], np.ndarray]:
+    """
+    pool_dye_slopes read near each frame: per frame (baseline, dye slope) from the LOCAL_POOL_FRAMES
+    inliers nearest it in luma, and the roll's outlier mask. A roll of fewer inliers takes the one
+    whole-roll fit for every frame.
+    """
+    floors = np.asarray(floors, dtype=np.float64)
+    ceils = np.asarray(ceils, dtype=np.float64)
+    whole, whole_slope, outliers = pool_dye_slopes(floors, ceils)
+    inliers = np.flatnonzero(~outliers)
+    if len(inliers) <= LOCAL_POOL_FRAMES:
+        return [(whole, whole_slope)] * len(floors), outliers
+    w = np.array([LUMA_R, LUMA_G, LUMA_B])
+    centre = (floors + ceils) @ w / 2.0
+    out = []
+    for i in range(len(floors)):
+        near = inliers[np.argsort(np.abs(centre[inliers] - centre[i]), kind="stable")[:LOCAL_POOL_FRAMES]]
+        base, slope, _ = pool_dye_slopes(floors[near], ceils[near])
+        out.append((base, slope))
+    return out, outliers
+
+
+# A frame's pull is how far reading the roll moves its own color; the roll's typical pull is the
+# median of them. Up to ROLL_TRUST_FULL times that, a frame takes the roll's color; past
+# ROLL_TRUST_NONE times, its own; blended between. A frame that far from its neighbours is one
+# the roll's model does not describe, more likely than one the roll should correct.
+ROLL_TRUST_FULL = 1.5
+ROLL_TRUST_NONE = 3.0
+# The roll stands in for a frame's own color only where that is unsure: a frame whose gray axis is
+# found with at least ROLL_OWN_SURE confidence keeps its own color, one at ROLL_OWN_UNSURE or less
+# (no grays: a sunset, a forest) takes the roll's, blended between.
+ROLL_OWN_SURE = 0.80
+ROLL_OWN_UNSURE = 0.55
+# A nearly blank frame (unexposed film, a frame of night sky) spans under this share of the roll's
+# typical tonal range: the roll's color on so short a range tints it, so it keeps its own.
+ROLL_MIN_RANGE = 0.5
+
+
+def trusted_roll_bounds(
+    floors: np.ndarray, ceils: np.ndarray, confidence: Optional[list] = None
+) -> tuple[list[tuple[LogNegativeBounds, float]], np.ndarray]:
+    """
+    Per frame (bounds, trust): local_dye_baselines read at the frame's own luma, then moved back
+    toward the frame's own measurement (trust 1 = the roll's color, 0 = its own). Trust falls with
+    an unusual pull, and with `confidence` (each frame's gray-axis confidence, None for none found)
+    a frame sure of its own grays needs none. The bounds keep the frame's luma, so they render with
+    no dye slope. Outliers get 0.
+    """
+    floors = np.asarray(floors, dtype=np.float64)
+    ceils = np.asarray(ceils, dtype=np.float64)
+    local, outliers = local_dye_baselines(floors, ceils)
+    reads, pulls = [], []
+    for i, (base, slope) in enumerate(local):
+        read = mix_luma_color_bounds(LogNegativeBounds(tuple(floors[i]), tuple(ceils[i])), base, slope)
+        r = np.hstack([np.asarray(read.floors), np.asarray(read.ceils)])
+        reads.append(r)
+        pulls.append(float(np.linalg.norm(r - np.hstack([floors[i], ceils[i]]))))
+    pulls_a = np.asarray(pulls)
+    typical = float(np.median(pulls_a[~outliers])) if (~outliers).any() else 0.0
+    w = np.array([LUMA_R, LUMA_G, LUMA_B])
+    span = (ceils - floors) @ w
+    usual_span = float(np.median(span[~outliers])) if (~outliers).any() else 0.0
+    out = []
+    for i, r in enumerate(reads):
+        if outliers[i] or span[i] < ROLL_MIN_RANGE * usual_span:
+            trust = 0.0
+        elif typical <= 0.0:
+            trust = 1.0
+        else:
+            ramp = (ROLL_TRUST_NONE - ROLL_TRUST_FULL) * typical
+            trust = float(np.clip((ROLL_TRUST_NONE * typical - pulls_a[i]) / ramp, 0.0, 1.0))
+        if confidence is not None and confidence[i] is not None:
+            need = (ROLL_OWN_SURE - float(confidence[i])) / (ROLL_OWN_SURE - ROLL_OWN_UNSURE)
+            trust *= float(np.clip(need, 0.0, 1.0))
+        own = np.hstack([floors[i], ceils[i]])
+        b = own + trust * (r - own)
+        out.append((LogNegativeBounds(tuple(float(v) for v in b[:3]), tuple(float(v) for v in b[3:])), trust))
+    return out, outliers
+
+
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
     order = np.argsort(values)
     cum = np.cumsum(weights[order])

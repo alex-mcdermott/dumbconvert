@@ -26,20 +26,21 @@ Key ideas for learning Qt:
 
 import os
 import sys
+from collections import OrderedDict
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Property, QEasingCurve, QEvent, QVariantAnimation, QItemSelectionModel, QPropertyAnimation, QSettings, QObject, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import (QBrush, QColor, QCursor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QLinearGradient,
+from PySide6.QtCore import Property, QEasingCurve, QEvent, QVariantAnimation, QItemSelectionModel, QPropertyAnimation, QSettings, QObject, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, QSizeF, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import (QBrush, QColor, QCursor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QIcon, QImage, QKeySequence, QLinearGradient,
                            QRadialGradient,
                            QPainter, QPainterPath, QPen, QPolygonF,
                            QPixmap, QShortcut, QTransform)
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QCompleter, QDoubleSpinBox, QFormLayout, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLayout, QLineEdit, QListWidget,
-    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStackedWidget,
+    QListView, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStackedWidget, QStatusBar,
     QStyledItemDelegate, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
@@ -51,8 +52,13 @@ PREVIEW_DRAFT = 800   # while a slider is moving: ~3x faster, replaced by a full
 # Priority in the worker pool for work someone is waiting for on screen (healing a click, a crop,
 # white balance), ahead of the thumbnails of a roll that is still loading
 URGENT = 2
-THUMB_SIZE = 120     # filmstrip thumbnails: fit in THUMB_SIZE x THUMB_H
-THUMB_H = 80
+THUMB_SIZE = 108     # filmstrip thumbnails: fit in THUMB_SIZE x THUMB_H
+THUMB_H = 72
+ROLL_AXIS_TRUST = 0.5   # a frame takes the roll's grey reference when it trusts the roll at least this much
+GRID_RENDER = 480    # Grid view: the long side its pictures are kept at (thumbnails render this size)
+GRID_CELL = (150, 360, 230)   # Grid view: smallest, largest and first cell width, px
+LEFT_W, RIGHT_W = 272, 336
+SCROLL_ROOM = 10     # kept beside the right column's panels for its scrollbar   # the rolls column and the controls column: slim, so the photo gets the room
 
 def corrections(st: "engine.Settings") -> dict[str, int]:
     """Corrections in keypad steps from the automatic conversion, as a lab scanner shows them."""
@@ -132,7 +138,7 @@ FILM_NEEDED = "Choose the film stock"   # a roll's card until it has one: colour
 
 
 # Settings that come from measuring or from the scanning setup, not from editing a frame.
-NOT_EDITS = ("roll_floors", "roll_ceils", "roll_axis", "roll_slope", "raw_wb", "flat_field", "light", "film", "grayscale",  # from the setup / film stock
+NOT_EDITS = ("roll_floors", "roll_ceils", "roll_axis", "roll_slope", "raw_wb", "flat_field", "light", "film", "stock", "grayscale",  # from the setup / film stock
              "auto_rect", "auto_key")                                                     # where Auto crop found the frame
 # Settings that stay with one frame when copying settings to other frames.
 PER_FRAME = ("rotation", "fine_rotation", "mirror", "crop", "auto_crop", "auto_rect", "auto_key", "analysis_rect",
@@ -163,7 +169,7 @@ class RollProgress(QWidget):
         lay.setContentsMargins(14, 0, 0, 0)      # in line with the status bar's messages
         lay.setSpacing(10)
         self.label = QLabel()
-        self.label.setStyleSheet(f"color: {COLORS['text']}; font-size: 11px;")
+        self.label.setObjectName("rollProgress")  # its colour from the stylesheet: it follows the theme
         lay.addWidget(self.label)
         self.bar = QWidget()
         self.bar.setFixedSize(self.BAR_W, 12)
@@ -629,7 +635,7 @@ def button(text: str, slot=None, name: str = "") -> QPushButton:
 
 # Preferences: the few choices that outlive a session (the Settings tab). Stored by macOS in
 # ~/Library/Preferences, next to the key bindings and the camera / lens presets.
-PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple", "pro": False}
+PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple", "pro": False, "vintage": False}
 
 
 def pref(key: str):
@@ -757,6 +763,20 @@ def _icon_mirror(p: QPainter, _=None):
     p.drawLine(QPointF(10, 3.5), QPointF(10, 16.5))
     p.drawPolygon([QPointF(7.2, 6), QPointF(7.2, 14), QPointF(2.5, 10)])
     p.drawPolygon([QPointF(12.8, 6), QPointF(12.8, 14), QPointF(17.5, 10)])
+
+
+def _icon_view_strip(p: QPainter, _=None):
+    """Strip view: one big frame over a row of small ones."""
+    p.drawRect(QRectF(3, 3, 14, 9))
+    for x in (3, 8.5, 14):
+        p.drawRect(QRectF(x, 14.5, 3, 2.5))
+
+
+def _icon_view_grid(p: QPainter, _=None):
+    """Grid view: three by three frames."""
+    for y in (3.5, 8.5, 13.5):
+        for x in (3, 8, 13):
+            p.drawRect(QRectF(x, y, 4, 3))
 
 
 class IconButton(FadeButton):
@@ -1116,6 +1136,9 @@ class Switch(QPushButton):
 
     def paintEvent(self, _e):
         p = QPainter(self)
+        if THEME == "vintage":                    # a classic check box: a white sunken square, a black tick
+            self._paint_checkbox(p)
+            return
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(0.5, 0.5, self.W - 1, self.H - 1)
         off, on = QColor(COLORS["track"]), QColor(COLORS["accent"])
@@ -1136,6 +1159,120 @@ class Switch(QPushButton):
         p.end()
 
 
+def _checkbox(p: QPainter, x: int, y: int, checked: bool, enabled: bool = True):
+    """A Windows 2000 check box at (x, y): 13 x 13, sunken, a tick when checked."""
+    p.fillRect(x, y, 13, 13, QColor("#ffffff" if enabled else "#c6c6c6"))
+    for c, pts in (("#808080", [(x, y + 12), (x, y), (x + 12, y)]), ("#404040", [(x + 1, y + 11), (x + 1, y + 1), (x + 11, y + 1)]),
+                   ("#ffffff", [(x, y + 12), (x + 12, y + 12), (x + 12, y)]), ("#c6c6c6", [(x + 1, y + 11), (x + 11, y + 11), (x + 11, y + 1)])):
+        p.setPen(QPen(QColor(c), 1))
+        p.drawPolyline([QPointF(a + 0.5, b + 0.5) for a, b in pts])
+    if checked:
+        p.setPen(QPen(QColor("#000000" if enabled else "#808080"), 2, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
+        p.drawPolyline([QPointF(x + 3.5, y + 6), QPointF(x + 5.5, y + 8.5), QPointF(x + 9.5, y + 3.5)])
+
+
+def _switch_checkbox(self, p: QPainter):
+    _checkbox(p, self.W - 15, (self.H - 13) // 2, self.isChecked(), self.isEnabled())
+    p.end()
+
+
+class NumberEdit(QLineEdit):
+    """Type a control's number instead of dragging it: Return or clicking away applies, Esc cancels.
+    It opens over the number it replaces, with that number selected, and goes away when done."""
+
+    def __init__(self, parent: QWidget, rect: QRect, text: str, apply, px: int = 12,
+                 align=Qt.AlignCenter, closed=None, bold: bool = False):
+        super().__init__(parent)
+        self._apply, self._done, self._closed = apply, False, closed
+        self.setObjectName("numberEdit")
+        # the size and weight of the number it stands in for: typing should barely show
+        self.setStyleSheet(f"font-size: {px}px; font-weight: {600 if bold else 400};")
+        self.setFrame(False)
+        self.setTextMargins(0, 0, 0, 0)
+        self.setAlignment(align | Qt.AlignVCenter)
+        self.setGeometry(rect)
+        self.setText(text)
+        self.selectAll()
+        self.show()
+        self.setFocus(Qt.MouseFocusReason)
+        self.editingFinished.connect(self._commit)
+
+    @staticmethod
+    def number(text: str) -> float | None:
+        """"+ 20", "–20", "-20", "20", "2,5" -> the number; anything else -> None."""
+        t = text.replace("–", "-").replace("−", "-").replace(" ", "").replace(",", ".")
+        try:
+            return float(t)
+        except ValueError:
+            return None
+
+    def _commit(self):
+        if self._done:
+            return
+        self._done = True
+        n = self.number(self.text())
+        self.deleteLater()
+        if self._closed:
+            self._closed()
+        if n is not None:
+            self._apply(n)
+
+    def event(self, e):
+        if e.type() == QEvent.ShortcutOverride and e.key() in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter):
+            e.accept()                            # these are the field's own, not the window's shortcuts
+            return True
+        return super().event(e)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self._done = True
+            self.deleteLater()
+            if self._closed:
+                self._closed()
+            return
+        super().keyPressEvent(e)
+
+
+def from_number(control, n: float) -> float:
+    """The value a control's shown number stands for: an amount is 0..100, a two-sided control
+    counts steps from its zero (the automatic result)."""
+    if control.unipolar:
+        return control.lo + n / 100.0 * (control.hi - control.lo)
+    return control.origin + n * control.step
+
+
+class WheelSteps:
+    """Two-finger scrolling or a mouse wheel as slider steps: the way the fingers move (a fader
+    goes up with them whatever the system's scroll direction), and a step only after a steady
+    amount of movement, so a swipe does not run the slider away."""
+
+    PX_PER_STEP = 24.0        # trackpad: pixels of finger travel per step
+    ANGLE_PER_STEP = 120.0    # mouse wheel: one notch
+
+    def __init__(self):
+        self._acc = 0.0
+
+    @staticmethod
+    def dominant(e) -> str:
+        d = e.pixelDelta() if not e.pixelDelta().isNull() else e.angleDelta()
+        return "x" if abs(d.x()) > abs(d.y()) else "y"
+
+    def steps(self, e, axis: str) -> int:
+        """Whole steps from this event along `axis`: + is fingers up (y) or to the right (x)."""
+        px = e.pixelDelta()
+        trackpad = not px.isNull()
+        d = px if trackpad else e.angleDelta()
+        v = float(d.y() if axis == "y" else -d.x())        # Qt: + is up, and left
+        if e.inverted():                                   # natural scrolling: the content follows the fingers
+            v = -v
+        if v * self._acc < 0:
+            self._acc = 0.0                                # turned back: start the new way afresh
+        self._acc += v / (self.PX_PER_STEP if trackpad else self.ANGLE_PER_STEP)
+        n = int(self._acc + (1e-6 if self._acc > 0 else -1e-6))
+        self._acc -= n
+        return n
+
+
 class LineSlider(QWidget):
     """One control as a thin horizontal line: its name, the line with a small marker, the value.
 
@@ -1152,11 +1289,12 @@ class LineSlider(QWidget):
         self.title, self.lo, self.hi, self.default, self.step = title, lo, hi, default, step
         self.unipolar = unipolar
         self.origin = lo if unipolar else 0.0          # where the filled part starts
-        self.minus_color, self.plus_color = minus or COLORS["text"], plus or COLORS["text"]
+        self._minus, self._plus = minus, plus          # "" = the text colour of the theme in use
         self.gradient: list | None = None              # a colour track, left to right (the colour mixer)
         self._value = default
         self._drag = False
         self._hover = False
+        self._typing = False                           # the number is being typed over: not drawn under it
         self.setFixedHeight(30)
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
@@ -1211,28 +1349,52 @@ class LineSlider(QWidget):
         p.drawText(QRectF(0, 0, self.LABEL_W, h), Qt.AlignVCenter | Qt.AlignLeft, self.title)
         x0, x1 = self._track()
         xo, xv = self._x(self.origin), self._x(self._value)
-        c = self.plus_color if self._value >= self.origin else self.minus_color
+        c = (self._plus if self._value >= self.origin else self._minus) or COLORS["text"]
         paint_slider(p, x0, x1, ty, xo, xv, 8,
                      QColor(ACCENT if lit else COLORS["pointer_on"] if moved else COLORS["pointer"]),
                      QColor(COLORS["fill"] if c == COLORS["text"] else c), gradient=self.gradient, lit=lit)
         # the value: "+ 20", "– 44", "0"
-        if self.unipolar:
-            n = round(100 * (self._value - self.lo) / (self.hi - self.lo))
-            text = f"{n}"
-        else:
-            n = round((self._value - self.origin) / self.step)
-            text = f"+ {n}" if n > 0 else f"– {-n}" if n < 0 else "0"
+        n = self.number()
+        text = f"{n}" if self.unipolar else f"+ {n}" if n > 0 else f"– {-n}" if n < 0 else "0"
         p.setPen(QColor(COLORS["text"] if moved else COLORS["muted"]))
-        p.drawText(QRectF(self.width() - self.VALUE_W - 6, 0, self.VALUE_W + 6, h), Qt.AlignVCenter | Qt.AlignRight, text)
+        if not self._typing:
+            p.drawText(QRectF(self.width() - self.VALUE_W - 6, 0, self.VALUE_W + 6, h), Qt.AlignVCenter | Qt.AlignRight, text)
         p.end()
+
+    def number(self) -> int:
+        """The number shown at the right: 0..100 for an amount, steps from zero otherwise."""
+        if self.unipolar:
+            return round(100 * (self._value - self.lo) / (self.hi - self.lo))
+        return round((self._value - self.origin) / self.step)
+
+    def edit_number(self):
+        """Click on the number: type one instead."""
+        if self._typing:
+            return
+        h = self.height()
+        self._typing = True
+        self.update()
+
+        def closed():
+            self._typing = False
+            self.update()
+        n = self.number()
+        shown = f"{n}" if self.unipolar else f"+ {n}" if n > 0 else f"– {-n}" if n < 0 else "0"
+        # QLineEdit keeps a couple of pixels inside its right edge: the box reaches past ours so the
+        # number stays exactly where it was drawn
+        NumberEdit(self, QRect(self.width() - self.VALUE_W - 4, 0, self.VALUE_W + 6 + 2, h), shown,
+                   lambda v: self._set(from_number(self, v), emit=True), px=12, align=Qt.AlignRight, closed=closed)
 
     def _value_at(self, x: float) -> float:
         x0, x1 = self._track()
         return self.lo + (min(max(x, x0), x1) - x0) / (x1 - x0) * (self.hi - self.lo)
 
     def mousePressEvent(self, e):
-        """Only the line takes a click: the name and the number are labels (double-click still resets)."""
+        """The line takes a click; the number opens for typing; the name is a label (double-click resets)."""
         x0, x1 = self._track()
+        if e.button() == Qt.LeftButton and e.position().x() > x1 + 8:
+            self.edit_number()
+            return
         if e.button() == Qt.LeftButton and x0 - 8 <= e.position().x() <= x1 + 8:
             self._drag = True
             self._set(self._value_at(e.position().x()), emit=True)
@@ -1241,6 +1403,8 @@ class LineSlider(QWidget):
     def mouseMoveEvent(self, e):
         if self._drag:
             self._set(self._value_at(e.position().x()), emit=True)
+        else:
+            self.setCursor(Qt.IBeamCursor if e.position().x() > self._track()[1] + 8 else Qt.PointingHandCursor)
 
     def mouseReleaseEvent(self, e):
         self._drag = False
@@ -1249,6 +1413,21 @@ class LineSlider(QWidget):
     def mouseDoubleClickEvent(self, e):
         self._drag = False
         self.reset()
+
+    def wheelEvent(self, e):
+        """Hover and swipe sideways: the slider follows the fingers a step at a time. A vertical
+        swipe goes on to the panel, which scrolls."""
+        if WheelSteps.dominant(e) != "x":
+            e.ignore()
+            return
+        if not hasattr(self, "_wheel"):
+            self._wheel = WheelSteps()
+        n = self._wheel.steps(e, "x")
+        if n:
+            self._set(self._value + n * self.step, emit=True)
+
+
+Switch._paint_checkbox = _switch_checkbox
 
 
 def _icon_tint(self, t: float):
@@ -1265,11 +1444,13 @@ class ThumbDelegate(QStyledItemDelegate):
     The frame under the mouse lights up. Both changes glide (FADE_MS)."""
 
     GROW = 1.1
+    GROW_BIG = 1.03       # in the grid a chosen frame grows only a little: its neighbours are close
     DIM = 0.80            # the frames around the chosen one step back a little
 
-    def __init__(self, view: QListWidget):
+    def __init__(self, view: QAbstractItemView, big: bool = False):
         super().__init__(view)
         self.view = view
+        self.big = big                            # the Grid view: large cells, the picture kept for it
         self._sel: dict[int, float] = {}          # row -> how far "selected" has come in (0..1)
         self._hot: dict[int, float] = {}          # row -> the same for "under the mouse"
         self._hover_row = -1
@@ -1303,7 +1484,7 @@ class ThumbDelegate(QStyledItemDelegate):
     def _tick(self):
         step, moving = self._timer.interval() / FADE_MS, False
         selected = {i.row() for i in self.view.selectedIndexes()}
-        for row in range(self.view.count()):
+        for row in range(self.view.model().rowCount()):
             for state, target in ((self._sel, 1.0 if row in selected else 0.0),
                                   (self._hot, 1.0 if row == self._hover_row else 0.0)):
                 v = state.get(row, 0.0)
@@ -1324,20 +1505,42 @@ class ThumbDelegate(QStyledItemDelegate):
         hot = ease(self._hot.get(index.row(), 0.0))
         icon = index.data(Qt.DecorationRole)
         text = index.data(Qt.DisplayRole)
+        kept = self.big and isinstance(index.data(Qt.UserRole), QPixmap)
         if text:                                  # a file that could not be read: its name, no picture
             p.setPen(QColor(COLORS["warn"]))
             f = p.font()
             f.setPixelSize(10)
             p.setFont(f)
             p.drawText(r.adjusted(4, 0, -4, 0), Qt.AlignCenter | Qt.TextWrapAnywhere, text)
+        elif kept:
+            pix = index.data(Qt.UserRole)             # the larger picture kept for the grid
+            box = r.adjusted(10, 10, -10, -16)
+            fit = QSizeF(pix.size()).scaled(box.size(), Qt.KeepAspectRatio)
+            k = 1.0 + (self.GROW_BIG - 1.0) * sel
+            w, h = fit.width() * k, fit.height() * k
+            pix_rect = QRectF(pix.rect())
         elif isinstance(icon, QIcon) and not icon.isNull():
             pix = icon.pixmap(QSize(THUMB_SIZE, THUMB_H), QIcon.Normal, QIcon.Off)
             size = pix.deviceIndependentSize()
             k = 1.0 + (self.GROW - 1.0) * sel
             w, h = size.width() * k, size.height() * k
-            target = QRectF(r.center().x() - w / 2, r.center().y() - h / 2, w, h)
+            pix_rect = QRectF(pix.rect())
+        else:
+            pix = None
+        if not text and pix is not None:
+            cy = r.center().y() - (3 if self.big else 0)
+            target = QRectF(r.center().x() - w / 2, cy - h / 2, w, h)
             p.setOpacity(self.DIM + (1.0 - self.DIM) * max(sel, hot))
-            p.drawPixmap(target, pix, QRectF(pix.rect()))
+            p.drawPixmap(target, pix, pix_rect)
+            if kept:                              # the frame number (the strip's is part of its picture)
+                f = p.font()
+                f.setPixelSize(10)
+                p.setFont(f)
+                num = str(index.row() + 1)
+                tag = QRectF(target.left() + 4, target.top() + 4, p.fontMetrics().horizontalAdvance(num) + 10, 14)
+                p.fillRect(tag, QColor(0, 0, 0, 170))
+                p.setPen(QColor("#d8d8dc"))               # light on the dark tag, in any theme
+                p.drawText(tag, Qt.AlignCenter, num)
             p.setOpacity(1.0)
             p.setBrush(Qt.NoBrush)
             edge = target.adjusted(-0.75, -0.75, 0.75, 0.75)
@@ -1346,10 +1549,10 @@ class ThumbDelegate(QStyledItemDelegate):
                 c.setAlphaF(0.45 * hot * (1.0 - sel))
                 p.setPen(QPen(c, 1.0))
                 p.drawRect(edge)
-            if sel > 0.01:
-                c = QColor(ACCENT)
+            if sel > 0.01:                        # the vintage theme marks the chosen frame in its yellow
+                c = QColor(COLORS["select"] if THEME == "vintage" else ACCENT)
                 c.setAlphaF(sel)
-                p.setPen(QPen(c, 1.5))
+                p.setPen(QPen(c, 2.0 if THEME == "vintage" else 1.5))
                 p.drawRect(edge)
             if self.edited(index.row()):          # adjusted by hand: a small accent mark under its corner
                 p.setPen(Qt.NoPen)
@@ -1358,6 +1561,8 @@ class ThumbDelegate(QStyledItemDelegate):
         p.restore()
 
     def sizeHint(self, option, index):
+        if self.big:
+            return self.view.gridSize()
         return QSize(THUMB_SIZE + 22, THUMB_H + 18)
 
 
@@ -1412,6 +1617,9 @@ class FaderTrack(QWidget):
         steps = self.fader.steps()
         lit = self._hover or self._drag or self.active
         p = QPainter(self)
+        if THEME == "vintage":
+            self._paint_vintage(p, pad, h, cy, px, steps)
+            return
         p.setRenderHint(QPainter.Antialiasing)
         shown = max(0 if self.unipolar else -self.SPAN, min(self.SPAN, steps))
         y = cy - shown * px
@@ -1488,8 +1696,15 @@ class FaderTrack(QWidget):
         self.fader._set(self.fader.default, emit=True)
 
     def wheelEvent(self, e):
-        d = 1 if e.angleDelta().y() > 0 else -1
-        self.fader.set_steps(self.fader.steps() + d)
+        """Hover and scroll up or down: the fader follows the fingers, a step at a time."""
+        if WheelSteps.dominant(e) != "y":
+            e.ignore()
+            return
+        if not hasattr(self, "_wheel"):
+            self._wheel = WheelSteps()
+        n = self._wheel.steps(e, "y")
+        if n:
+            self.fader.set_steps(self.fader.steps() + n)
 
 
 class Stepper(QWidget):
@@ -1523,6 +1738,8 @@ class Stepper(QWidget):
         self.value_lbl.setObjectName("faderValue")
         self.value_lbl.setAlignment(Qt.AlignCenter)
         self.value_lbl.mouseDoubleClickEvent = lambda e: self._set(self.default, emit=True)
+        self.value_lbl.mousePressEvent = lambda e: self.edit_number() if e.button() == Qt.LeftButton else None
+        self.value_lbl.setCursor(Qt.IBeamCursor)
         for w in (self.title_lbl, self.plus, self.track, self.minus, self.value_lbl):
             lay.addWidget(w, 0, Qt.AlignHCenter)
         self._set(default)
@@ -1549,6 +1766,25 @@ class Stepper(QWidget):
     def steps(self) -> int:
         return round((self._value - self.origin) / self.step)
 
+    def number(self) -> int:
+        """The number under the fader: 0..100 for an amount, steps from the automatic result otherwise."""
+        if self.unipolar:
+            return round(100 * (self._value - self.lo) / (self.hi - self.lo))
+        return self.steps()
+
+    def edit_number(self):
+        """Click on the number: type one instead."""
+        if self.findChild(NumberEdit) is not None:
+            return
+        g = self.value_lbl.geometry()
+        w = max(g.width(), 32)
+        text = self.value_lbl.text()
+        bold = bool(self.value_lbl.property("edited"))
+        self.value_lbl.setText("")                # typed over: the old number does not show through
+        NumberEdit(self, QRect(g.center().x() - w // 2, g.y(), w, g.height()), text,
+                   lambda n: self._set(from_number(self, n), emit=True), px=11, bold=bold,
+                   closed=lambda: self._set(self._value))
+
     def set_steps(self, n: int):
         if n != self.steps():
             self._set(self.origin + n * self.step, emit=True)
@@ -1566,7 +1802,7 @@ class Stepper(QWidget):
             self.value_lbl.setText(f"{round(100 * (self._value - self.lo) / (self.hi - self.lo))}")
         else:                                    # steps from the automatic result
             self.value_lbl.setText(f"{n:+d}" if n else "0")
-        self.value_lbl.setToolTip(f"{self._value:.2f}  ·  double-click to reset")
+        self.value_lbl.setToolTip("Click to type a number · double-click to reset")
         edited = abs(self._value - (self.lo if self.unipolar else self.default)) > 1e-6
         if self.value_lbl.property("edited") != edited:
             self.value_lbl.setProperty("edited", edited)
@@ -1587,7 +1823,7 @@ class Backdrop(QWidget):
 
     PATTERN = "mat"   # "dots", "lines", or "mat": a fine grid of thin lines, a stronger one every MAJOR cells
     SPACING = 8       # px between dots / lines
-    MAJOR = 4         # mat: a stronger line every 4 cells, like a cutting mat
+    MAJOR = 5         # mat: a stronger line every 5 cells, like a cutting mat
     DOT = 0.5         # dot size or line width in px (0.5 = one device pixel on Retina, the thinnest there is)
 
     def __init__(self):
@@ -1747,6 +1983,41 @@ def _icon_chevron_down(p: QPainter, _arg=None):
     p.drawPolyline([QPointF(6.0, 8.0), QPointF(10.0, 12.0), QPointF(14.0, 8.0)])
 
 
+def _paint_trackbar(p: QPainter, x0: float, x1: float, ty: float, xv: float, ticks: int, gradient):
+    """The vintage theme's slider: a Windows 2000 trackbar. A sunken groove, ticks under it and a
+    raised grey thumb with a point; a colour slider keeps its colours inside the groove."""
+    aa = p.testRenderHint(QPainter.Antialiasing)
+    p.setRenderHint(QPainter.Antialiasing, False)
+    g = QRectF(x0, ty - 2, x1 - x0, 4)
+    if gradient:
+        lg = QLinearGradient(x0, 0, x1, 0)
+        for i, c in enumerate(gradient):
+            lg.setColorAt(i / max(len(gradient) - 1, 1), QColor(c))
+        p.fillRect(g, QBrush(lg))
+    else:
+        p.fillRect(g, QColor("#ffffff"))
+    p.setPen(QColor("#808080"))
+    p.drawLine(QPointF(g.left(), g.top()), QPointF(g.right(), g.top()))
+    p.drawLine(QPointF(g.left(), g.top()), QPointF(g.left(), g.bottom()))
+    p.setPen(QColor("#404040"))
+    p.drawLine(QPointF(g.left() + 1, g.top() + 1), QPointF(g.right() - 1, g.top() + 1))
+    p.setPen(QColor("#000000"))
+    for i in range(ticks + 1):
+        x = round(x0 + (x1 - x0) * i / ticks)
+        p.drawLine(QPointF(x, ty + 7), QPointF(x, ty + 9))
+    x = round(xv)
+    body = [QPointF(x - 4, ty - 7), QPointF(x + 4, ty - 7), QPointF(x + 4, ty + 3), QPointF(x, ty + 6), QPointF(x - 4, ty + 3)]
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#c6c6c6"))
+    p.drawPolygon(QPolygonF(body))
+    p.setPen(QColor("#ffffff"))
+    p.drawPolyline([body[4], body[0], body[1]])
+    p.setPen(QColor("#404040"))
+    p.drawPolyline([body[1], body[2], body[3]])
+    p.drawLine(body[3], body[4])
+    p.setRenderHint(QPainter.Antialiasing, aa)
+
+
 def paint_slider(p: QPainter, x0: float, x1: float, ty: float, xo: float, xv: float, ticks: int,
                  pointer: QColor, fill: QColor | None, major: int = 0, gradient: list | None = None,
                  lit: bool = False):
@@ -1754,6 +2025,9 @@ def paint_slider(p: QPainter, x0: float, x1: float, ty: float, xo: float, xv: fl
     `ticks` marks the track in that many even steps (ticks + 1 lines, the ends on the track's ends);
     with `major`, every major-th tick is a little longer. With `gradient` (colours, left to right) the
     track itself shows what the slider does, as Lightroom's colour sliders do, and has no fill."""
+    if THEME == "vintage":
+        _paint_trackbar(p, x0, x1, ty, xv, ticks, gradient)
+        return
     p.setPen(QPen(QColor(COLORS["tick"]), 1))
     for i in range(ticks + 1):
         x = round(x0 + (x1 - x0) * i / ticks - 0.5) + 0.5      # on whole pixels, never past the ends
@@ -1902,6 +2176,9 @@ class SlideTabs(QWidget):
 
     def paintEvent(self, e):
         p = QPainter(self)
+        if THEME == "vintage":
+            self._paint_vintage(p)
+            return
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(QPen(QColor(COLORS["edge_lo"]), 1))                 # the recessed row
@@ -1927,6 +2204,72 @@ class SlideTabs(QWidget):
             p.setPen(QColor(mix(rest, COLORS["text"], near)))
             p.drawText(QRectF(3 + i * cell, 0, cell, self.height()), Qt.AlignCenter, name)
         p.end()
+
+
+def _bevel(p: QPainter, r: QRect, sunken: bool):
+    """A Windows 2000 bevel around `r`: raised (light top-left) or sunken (dark top-left)."""
+    hi, lo, mid = QColor("#ffffff"), QColor("#404040"), QColor("#808080")
+    a, b = (lo, hi) if sunken else (hi, lo)
+    x0, y0, x1, y1 = r.left(), r.top(), r.right(), r.bottom()
+    p.setPen(a)
+    p.drawLine(x0, y0, x1, y0)
+    p.drawLine(x0, y0, x0, y1)
+    p.setPen(b)
+    p.drawLine(x0, y1, x1, y1)
+    p.drawLine(x1, y0, x1, y1)
+    p.setPen(mid)
+    if sunken:
+        p.drawLine(x0 + 1, y0 + 1, x1 - 1, y0 + 1)
+        p.drawLine(x0 + 1, y0 + 1, x0 + 1, y1 - 1)
+    else:
+        p.drawLine(x0 + 1, y1 - 1, x1 - 1, y1 - 1)
+        p.drawLine(x1 - 1, y0 + 1, x1 - 1, y1 - 1)
+
+
+def _fader_vintage(self, p: QPainter, pad: float, h: float, cy: float, px: float, steps: int):
+    """The vintage theme's fader: a vertical Windows 2000 trackbar, ticks either side and a grey
+    raised thumb; the zero tick is longer."""
+    cx = self.width() // 2
+    shown = max(0 if self.unipolar else -self.SPAN, min(self.SPAN, steps))
+    y = round(cy - shown * px)
+    p.setPen(QColor("#000000"))
+    for k in range(0 if self.unipolar else -self.SPAN, self.SPAN + 1, 5):
+        ty = round(cy - k * px)
+        n = 6 if k == 0 else 3
+        p.drawLine(cx - 7 - n, ty, cx - 8, ty)
+        p.drawLine(cx + 8, ty, cx + 7 + n, ty)
+    groove = QRect(cx - 2, round(pad) - 2, 4, round(h) + 4)
+    p.fillRect(groove, QColor("#ffffff"))
+    _bevel(p, groove, True)
+    thumb = QRect(cx - 9, y - 5, 18, 10)
+    p.fillRect(thumb, QColor("#c6c6c6"))
+    _bevel(p, thumb, False)
+    p.setPen(QColor("#0e8f8c" if (self._hover or self._drag or self.active) else "#000000"))
+    p.drawLine(cx - 5, y, cx + 4, y)
+    p.end()
+
+
+def _slidetabs_vintage(self, p: QPainter):
+    """The vintage theme's segmented choice: a row of push buttons, the chosen one pushed in."""
+    n = len(self.labels)
+    w, h = self.width(), self.height()
+    f = QFont("Tahoma")
+    f.setPixelSize(11)
+    chosen = round(self._pos)
+    for i, name in enumerate(self.labels):
+        x0, x1 = round(i * w / n), round((i + 1) * w / n) - 1
+        cell = QRect(x0, 0, x1 - x0 + 1, h)
+        p.fillRect(cell, QColor("#f2ec8c" if i == chosen else "#c6c6c6"))
+        _bevel(p, cell, i == chosen)
+        f.setBold(i == chosen)
+        p.setFont(f)
+        p.setPen(QColor("#000000"))
+        p.drawText(cell.translated(1, 1) if i == chosen else cell, Qt.AlignCenter, name)
+    p.end()
+
+
+SlideTabs._paint_vintage = _slidetabs_vintage
+FaderTrack._paint_vintage = _fader_vintage
 
 
 class ClipBox(QWidget):
@@ -2492,8 +2835,8 @@ class PreviewLabel(QLabel):
         self.crop_mode = False
         self.picking = False
         self.heal_mode = False
-        self.brush_px = 10.0                 # brush radius on screen
-        self.heal_marks: list[tuple[QPointF, float]] = []   # healed spots: (0..1 position, radius px)
+        self.brush_px = 0.01                 # brush radius, as a share of the picture's width on screen
+        self.heal_marks: list[tuple[QPointF, float]] = []   # healed spots: (0..1 position, radius as brush_px)
         self.area_mode = False               # drawing areas to clean (dust and scratches found for you)
         self.area_marks: list[list[QPointF]] = []           # the areas of this frame, 0..1 of the picture
         self._lasso: list[QPointF] | None = None            # the shape being drawn, in widget pixels
@@ -2501,15 +2844,17 @@ class PreviewLabel(QLabel):
         self.setMouseTracking(True)
         self.crop: QRectF | None = None      # normalized 0..1 in the image
         self.ratio: float | None = None      # width / height the frame is held to (None = free)
+        self.ratio_follows = False           # "Original": the frame's own shape, kept as the picture changes
         # where a film format's frame may go: the whole picture, or what Auto crop kept (not the border)
         self.format_area = QRectF(0, 0, 1, 1)
-        self._grab: str | None = None        # what is being dragged: "tl" "tr" "bl" "br" or "move"
+        self._grab: str | None = None        # what is being dragged: a corner, an edge ("t" "b" "l" "r") or "move"
         self._grab_from: QPointF | None = None
         self._grab_rect: QRectF | None = None
         # Zoom, like Lightroom: 1.0 = fit (never smaller); `center` = the picture point (0..1) in the
         # middle of the view; `hires` = a full-resolution render, used once the preview runs out of pixels
         self.zoom = 1.0
         self.border = 0.0                 # the white border, as a fraction of the picture's long side
+        self.border_whole = 0.0           # the same border as a fraction of the uncropped scan's long side (cropping)
         # Moving between views glides and cross-fades (frame switch, turn, crop on/off); edits never do.
         self._glide = QVariantAnimation(self)
         self._glide.setDuration(240)
@@ -2750,7 +3095,10 @@ class PreviewLabel(QLabel):
             if not draft or not self._aspect or abs(aspect - self._aspect) / self._aspect > 0.01:
                 old, self._aspect = self._aspect, aspect
                 if self.crop_mode and self.ratio and self.crop and old and abs(aspect - old) / old > 0.001:
-                    self._refit_crop()       # a format picked before the whole picture arrived
+                    if self.ratio_follows:   # Original: the frame stays put, its shape is measured again
+                        self.ratio = self.crop.width() * aspect / max(self.crop.height(), 1e-6)
+                    else:
+                        self._refit_crop()   # a format picked before the whole picture arrived
         if fade:
             if self.image_rect() != self._old_rect:
                 self.glide_from(self._old_rect)
@@ -2809,12 +3157,14 @@ class PreviewLabel(QLabel):
         if self.zoom <= 1.0 or r.isEmpty():
             return r
         w, h = r.width() * self.zoom, r.height() * self.zoom
-        ref, b = self._ref(), self.bounds()
+        ref = self._ref()
         x = ref.x() - self.center.x() * w
         y = ref.y() - self.center.y() * h
-        # bigger than the window: no empty space at its sides; smaller: kept wholly in view
-        x = min(b.left(), max(b.right() - w, x)) if w > b.width() else min(max(x, b.left()), b.right() - w)
-        y = min(b.top(), max(b.bottom() - h, y)) if h > b.height() else min(max(y, b.top()), b.bottom() - h)
+        # dragged freely: any part of the picture, a corner included, can come to the middle of the
+        # photo's area (where the tools work), but never all of it out of reach
+        mid = QRectF(self.rect()).center()
+        x = min(max(x, mid.x() - w), mid.x())
+        y = min(max(y, mid.y() - h), mid.y())
         return QRectF(x, y, w, h)
 
     def _sync_center(self):
@@ -2887,8 +3237,11 @@ class PreviewLabel(QLabel):
         return super().event(e)
 
     def _framed(self) -> float:
-        """The white border's width as a fraction of the picture's long side; 0 while it is not shown."""
-        return self.border if (self.border > 0 and not self.crop_mode) else 0.0
+        """The white border's width as a fraction of the picture's long side; 0 while it is not shown.
+        Cropping: room for it around the whole scan, where it lies around the crop frame."""
+        if self.crop_mode:
+            return self.border_whole
+        return self.border if self.border > 0 else 0.0
 
     def image_rect(self) -> QRectF:
         """Where the picture sits inside the label at fit: on whole pixels, from the last full render's shape.
@@ -2917,7 +3270,7 @@ class PreviewLabel(QLabel):
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         r = self.view_rect()
         f = self._framed()
-        if f and self.zoom <= 1.0:                    # the white border, like a print's
+        if f and self.zoom <= 1.0 and not self.crop_mode:   # the white border, like a print's
             b = round(f * max(r.width(), r.height()))
             p.fillRect(r.adjusted(-b, -b, b, b), QColor("#ffffff"))
         if self.zoom > 1.0:
@@ -2958,6 +3311,12 @@ class PreviewLabel(QLabel):
             p.fillRect(QRectF(r.left(), c.bottom(), r.width(), r.bottom() - c.bottom()), shade)
             p.fillRect(QRectF(r.left(), c.top(), c.left() - r.left(), c.height()), shade)
             p.fillRect(QRectF(c.right(), c.top(), r.right() - c.right(), c.height()), shade)
+            if self.border_whole > 0:             # the white border around the frame, as it will export
+                b = round(self.border_whole * max(r.width(), r.height()))
+                band = QPainterPath()
+                band.addRect(c.adjusted(-b, -b, b, b))
+                band.addRect(c)                   # odd-even fill: only the band between the two
+                p.fillPath(band, QColor("#ffffff"))
             p.setRenderHint(QPainter.Antialiasing, False)
             p.setPen(QPen(QColor(255, 255, 255, 60), 1))      # thirds, to compose by
             for i in (1, 2):
@@ -2968,25 +3327,37 @@ class PreviewLabel(QLabel):
             p.setBrush(Qt.NoBrush)
             p.drawRect(c)
             arm = min(22.0, c.width() / 3, c.height() / 3)    # the corner grips
-            p.setPen(QPen(QColor("#ffffff"), 3, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
-            for cx, cy, dx, dy in ((c.left(), c.top(), 1, 1), (c.right(), c.top(), -1, 1),
-                                   (c.left(), c.bottom(), 1, -1), (c.right(), c.bottom(), -1, -1)):
-                p.drawPolyline([QPointF(cx + dx * arm, cy), QPointF(cx, cy), QPointF(cx, cy + dy * arm)])
+            bar = arm * 0.7                                   # and a short bar in the middle of each edge
+            mid = c.center()
+            # a dark outline under the white: the grips stay seen on the white border and on bright film
+            for pen in (QPen(QColor(0, 0, 0, 150), 5, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin),
+                        QPen(QColor("#ffffff"), 3, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin)):
+                p.setPen(pen)
+                for cx, cy, dx, dy in ((c.left(), c.top(), 1, 1), (c.right(), c.top(), -1, 1),
+                                       (c.left(), c.bottom(), 1, -1), (c.right(), c.bottom(), -1, -1)):
+                    p.drawPolyline([QPointF(cx + dx * arm, cy), QPointF(cx, cy), QPointF(cx, cy + dy * arm)])
+                for a_, b_ in ((QPointF(mid.x() - bar, c.top()), QPointF(mid.x() + bar, c.top())),
+                               (QPointF(mid.x() - bar, c.bottom()), QPointF(mid.x() + bar, c.bottom())),
+                               (QPointF(c.left(), mid.y() - bar), QPointF(c.left(), mid.y() + bar)),
+                               (QPointF(c.right(), mid.y() - bar), QPointF(c.right(), mid.y() + bar))):
+                    p.drawLine(a_, b_)
             p.setRenderHint(QPainter.Antialiasing, True)
         if self.heal_mode:
             p.setRenderHint(QPainter.Antialiasing)
             p.setBrush(Qt.NoBrush)
-            for pos, rad in self.heal_marks:          # spots already healed
+            for pos, share in self.heal_marks:        # spots already healed: they grow with the zoom
                 c = QPointF(r.x() + pos.x() * r.width(), r.y() + pos.y() * r.height())
+                rad = share * r.width()
                 p.setPen(QPen(QColor(0, 0, 0, 120), 2.5))
                 p.drawEllipse(c, rad, rad)
                 p.setPen(QPen(QColor(255, 255, 255, 170), 1))
                 p.drawEllipse(c, rad, rad)
-            if self._mouse is not None and r.contains(self._mouse):   # the brush
+            if self._mouse is not None and r.contains(self._mouse):   # the brush, the size it heals
+                rad = self.brush_px * r.width()
                 p.setPen(QPen(QColor(0, 0, 0, 160), 3))
-                p.drawEllipse(self._mouse, self.brush_px, self.brush_px)
+                p.drawEllipse(self._mouse, rad, rad)
                 p.setPen(QPen(QColor(ACCENT), 1.5))
-                p.drawEllipse(self._mouse, self.brush_px, self.brush_px)
+                p.drawEllipse(self._mouse, rad, rad)
         if self.area_mode:
             p.setRenderHint(QPainter.Antialiasing)
             wash = QColor(ACCENT2)
@@ -3040,11 +3411,11 @@ class PreviewLabel(QLabel):
             return a < 1.0
         return shape < 1.0
 
-    def set_ratio(self, ratio: float | None):
+    def set_ratio(self, ratio: float | None, follows: bool = False):
         """Hold the frame to width / height `ratio` (None = free): the largest such frame the
         whole picture allows, kept as near the old frame's centre as it fits. (Fitting it inside
         the old frame instead would make every format after a narrow one, like 1:1, narrow too.)"""
-        self.ratio = ratio
+        self.ratio, self.ratio_follows = ratio, follows and ratio is not None
         k = self._k()
         if k and self.crop:
             self.crop = self._largest(k, self.crop.center(), self.format_area)
@@ -3067,7 +3438,38 @@ class PreviewLabel(QLabel):
         for name, corner in (("tl", c.topLeft()), ("tr", c.topRight()), ("bl", c.bottomLeft()), ("br", c.bottomRight())):
             if abs(pos.x() - corner.x()) <= reach and abs(pos.y() - corner.y()) <= reach:
                 return name
+        along_x = c.left() < pos.x() < c.right()            # anywhere along an edge pulls that edge
+        along_y = c.top() < pos.y() < c.bottom()
+        for name, near in (("t", along_x and abs(pos.y() - c.top()) <= reach / 2),
+                           ("b", along_x and abs(pos.y() - c.bottom()) <= reach / 2),
+                           ("l", along_y and abs(pos.x() - c.left()) <= reach / 2),
+                           ("r", along_y and abs(pos.x() - c.right()) <= reach / 2)):
+            if near:
+                return name
         return "move" if c.contains(pos) else None
+
+    def _drag_edge(self, m: QPointF, start: QRectF, g: str) -> QRectF:
+        """Pull one edge: the opposite edge stays; a held shape grows the other way about its middle."""
+        k = self._k()
+        if g in ("l", "r"):
+            a = start.right() if g == "l" else start.left()
+            s = -1 if g == "l" else 1
+            w = min(max((m.x() - a) * s, self.MIN_CROP), a if s < 0 else 1.0 - a)
+            h, y = start.height(), start.y()
+            if k:
+                w = min(w, k)                                # its height must fit in the picture
+                h = w / k
+                y = min(max(start.center().y() - h / 2, 0.0), 1.0 - h)
+            return QRectF(a - w if s < 0 else a, y, w, h)
+        a = start.bottom() if g == "t" else start.top()
+        s = -1 if g == "t" else 1
+        h = min(max((m.y() - a) * s, self.MIN_CROP), a if s < 0 else 1.0 - a)
+        w, x = start.width(), start.x()
+        if k:
+            h = min(h, 1.0 / k)
+            w = h * k
+            x = min(max(start.center().x() - w / 2, 0.0), 1.0 - w)
+        return QRectF(x, a - h if s < 0 else a, w, h)
 
     def _drag_crop(self, pos: QPointF):
         r, start, g = self.view_rect(), self._grab_rect, self._grab
@@ -3079,6 +3481,8 @@ class PreviewLabel(QLabel):
             x = min(max(start.x() + dx, 0.0), 1.0 - start.width())
             y = min(max(start.y() + dy, 0.0), 1.0 - start.height())
             self.crop = QRectF(x, y, start.width(), start.height())
+        elif len(g) == 1:
+            self.crop = self._drag_edge(self._norm(pos), start, g)
         else:
             m = self._norm(pos)
             # the corner opposite the one being pulled stays where it is
@@ -3254,6 +3658,7 @@ class PreviewLabel(QLabel):
             else:                                 # show what a press here would do
                 g = self._grip_at(e.position())
                 self.setCursor(Qt.SizeFDiagCursor if g in ("tl", "br") else Qt.SizeBDiagCursor if g in ("tr", "bl")
+                               else Qt.SizeVerCursor if g in ("t", "b") else Qt.SizeHorCursor if g in ("l", "r")
                                else Qt.OpenHandCursor if g == "move" else Qt.ArrowCursor)
 
     def mouseReleaseEvent(self, e):
@@ -3339,7 +3744,7 @@ class ExportDialog(QDialog):
         self.scope.addItem("All groups", "all")
         self.scope.addItem("Current group", "group")
         if selected:
-            self.scope.addItem(f"Selected ({selected})", "selection")
+            self.scope.addItem("This frame" if selected == 1 else f"Selected ({selected})", "selection")
         self.scope.setCurrentIndex(max(self.scope.findData(extra.get("scope", "all")), 0))
         form.addRow("Export", self.scope)
 
@@ -3566,6 +3971,38 @@ class ContactSheetDialog(QDialog):
         return opts, self.dest.text().strip(), self.reveal.isChecked()
 
 
+class StatusBar(QStatusBar):
+    """The bar at the bottom: messages on the left, the view switch in the middle. A message never
+    runs under the switch: it is cut short there with an ellipsis (the whole text is its tooltip)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.centre: QWidget | None = None
+
+    def set_centre(self, w: QWidget):
+        self.centre = w
+        w.setParent(self)
+        w.show()
+        self._place()
+
+    def _place(self):
+        if self.centre is not None:
+            hint = self.centre.sizeHint()
+            self.centre.setGeometry((self.width() - hint.width()) // 2, (self.height() - hint.height()) // 2,
+                                    hint.width(), hint.height())
+            self.centre.raise_()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._place()
+
+    def showMessage(self, text: str, timeout: int = 0):
+        room = (self.centre.x() if self.centre is not None and self.centre.isVisible() else self.width()) - 40
+        short = self.fontMetrics().elidedText(text, Qt.ElideRight, max(room, 80))
+        self.setToolTip(text if short != text else "")
+        super().showMessage(short, timeout)
+
+
 class MainWindow(QMainWindow):
     TOOLTIPS = {
         "highlight_tone": "The bright parts: left brings back detail in skies and skin, right brightens them",
@@ -3625,7 +4062,13 @@ class MainWindow(QMainWindow):
         self.zoom_pool.setMaxThreadCount(1)
         self.zoom_pool.setExpiryTimeout(-1)
         self._hires_key = None                        # what the full-resolution render on screen shows
+        # Full-resolution renders of the last few frames looked at (settings key -> picture): going
+        # back to one, or zooming in again, shows it at once. Only the frame on screen keeps its decode.
+        self._detail: "OrderedDict" = OrderedDict()
         self._hires_busy = False
+        self._hires_bg = False                        # the render under way was started ahead of a zoom
+        self._prefetch_timer = QTimer(singleShot=True, interval=self.PREFETCH_MS)
+        self._prefetch_timer.timeout.connect(self._prefetch_detail)
         self._src_long: dict = {}                     # scan size per file (to know where 100% is)
         self.heal_size = 24.0                     # brush diameter, px at NegPy's 1600 px reference
         self._uv = None                           # (photo, geometry key, grid) for mapping clicks
@@ -3643,7 +4086,41 @@ class MainWindow(QMainWindow):
         self.signals.roll_progress.connect(self.on_roll_progress)
         self.roll_progress = RollProgress()
         self.roll_progress.after_done = self._show_roll_progress     # then ask for a missing film stock
+        self.setStatusBar(StatusBar(self))
         self.statusBar().addWidget(self.roll_progress)
+        # At the right of the bottom bar: the view switch (and, in Grid, how big its frames are)
+        views = QWidget()
+        views.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        vl = QHBoxLayout(views)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(2)
+        vl.setSizeConstraint(QLayout.SetFixedSize)
+        # [room as wide as the slider] [Strip] [Grid] [slider]: the two icons sit exactly in the middle
+        self.grid_size = QSlider(Qt.Horizontal)
+        self.grid_size.setObjectName("gridSize")
+        self.grid_size.setRange(GRID_CELL[0], GRID_CELL[1])
+        self.grid_size.setValue(GRID_CELL[2])
+        self.grid_size.setFixedWidth(90)
+        self.grid_size.setToolTip("Frame size in the grid")
+        self.grid_size.valueChanged.connect(self._set_grid_cell)
+        keep = self.grid_size.sizePolicy()
+        keep.setRetainSizeWhenHidden(True)            # hidden in Strip, its room kept: the icons never move
+        self.grid_size.setSizePolicy(keep)
+        vl.addSpacing(90 + 10)
+        self.view_btns = {}
+        for name, draw, tip in (("strip", _icon_view_strip, "Strip: one photo over the filmstrip"),
+                                ("grid", _icon_view_grid, "Grid: the whole roll at once")):
+            b = IconButton(draw, None, lambda n=name: self.set_view(n), tip)
+            b.setObjectName("viewSwitch")
+            b.setMinimumHeight(0)
+            b.setFixedSize(26, 20)
+            b.scale = 0.8
+            self.view_btns[name] = b
+            vl.addWidget(b)
+        vl.addSpacing(10)
+        vl.addWidget(self.grid_size)
+        self.statusBar().set_centre(views)
+        self._mark_view()
 
         # While a control is moving: quick draft renders, back to back. Once it rests for a
         # moment: one full-quality render (and the thumbnails of other selected frames).
@@ -3716,6 +4193,7 @@ class MainWindow(QMainWindow):
         self._autocrop_asked: dict = {}           # photo -> the framing key a search is running for
         self._levelling: set = set()              # frames whose Auto crop levelling is still being measured
         self._crop_seed: QRectF | None = None     # the auto crop the crop tool opened on (unchanged = still Auto)
+        self._crop_original: float | None = None  # the crop tool's "Original": the frame's shape when it opened
         self._wb_running = 0                      # white balances still being measured
         self.signals.note.connect(self.on_note)
 
@@ -3859,7 +4337,7 @@ class MainWindow(QMainWindow):
 
     def _update_toolbars(self):
         """Under the photo: the Convert actions, or the EXIF copy / paste actions on the Exif tab."""
-        loaded = bool(self.groups) and not self._fullscreen
+        loaded = bool(self.groups) and not self._fullscreen and getattr(self, "view_mode", "strip") == "strip"
         exif = self.right_stack.currentIndex() == 1
         cropping = self.preview.crop_mode
         self.toolbar.setVisible(loaded and not exif and not cropping)
@@ -3886,6 +4364,9 @@ class MainWindow(QMainWindow):
         accepting that keeps ↑ / ↓ from also triggering their own shortcut (next roll...).
         """
         t = e.type()
+        if t == QEvent.Resize and hasattr(self, "gallery") and obj is self.gallery.viewport():
+            self._set_grid_cell()                 # the Grid view's columns fill its new width
+            return False
         if t == QEvent.ApplicationDeactivate:
             self._set_adjusting(None)
         if t not in (QEvent.KeyPress, QEvent.KeyRelease, QEvent.ShortcutOverride):
@@ -3972,6 +4453,8 @@ class MainWindow(QMainWindow):
     def toggle_fullscreen(self):
         """F: only the photo, on black, across the whole screen. F or Esc brings the window back.
         Every key still works there (next frame, corrections, zoom...)."""
+        if self.view_mode == "grid" and self.current:   # a tool for the photo: open it first
+            self.set_view("strip")
         if not self.current and not self._fullscreen:
             return
         on = not self._fullscreen
@@ -3984,7 +4467,7 @@ class MainWindow(QMainWindow):
         self.title.setVisible(not on)
         self.statusBar().setVisible(not on)
         self.right_stack.setVisible(not on and bool(self.groups))
-        self.grid.setVisible(not on and bool(self.groups))
+        self.grid.setVisible(not on and bool(self.groups) and self.view_mode == "strip")
         self._root.setContentsMargins(*((0, 0, 0, 0) if on else self._root_margins))
         if on:
             self.left.setVisible(False)
@@ -4004,9 +4487,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(150, self._check_sharp_fit)   # once the window has its full-screen size
         else:
             self.preview.fit_hires = None
-            if self.preview.hires is not None or self._hires_key is not None:
-                self.preview.hires, self._hires_key = None, None
-                self.zoom_pool.start(Job(engine.release_cache, lambda r: None))   # free the full decode
+            self._park_detail()
 
     def _sharp_fit_wanted(self) -> bool:
         """Full view shows the whole picture larger than the preview has pixels for: render it in full."""
@@ -4061,6 +4542,30 @@ class MainWindow(QMainWindow):
         self.grid.currentRowChanged.connect(self.on_select)
         self.grid.itemSelectionChanged.connect(lambda: self.refresh_exif())
 
+        # ---- The Grid view: the same frames (the filmstrip's own list and selection), as a gallery
+        self.view_mode = "strip"                      # "strip": one photo over the filmstrip; "grid": the gallery
+        self.gallery = QListView()
+        self.gallery.setModel(self.grid.model())
+        self.gallery.setSelectionModel(self.grid.selectionModel())   # one selection: batch edits work in both
+        self.gallery.setViewMode(QListView.IconMode)
+        self.gallery.setFlow(QListView.LeftToRight)
+        self.gallery.setWrapping(True)
+        self.gallery.setResizeMode(QListView.Adjust)
+        self.gallery.setMovement(QListView.Static)
+        self.gallery.setUniformItemSizes(True)
+        self.gallery.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.gallery.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.gallery.setObjectName("gallery")
+        self.gallery.setFrameShape(QFrame.NoFrame)
+        self._set_grid_cell(GRID_CELL[2])
+        self.gallery.viewport().installEventFilter(self)      # resized: the columns fill the width again
+        big = ThumbDelegate(self.gallery, big=True)
+        big.edited = self._frame_edited
+        self.gallery.setItemDelegate(big)
+        self.gallery.doubleClicked.connect(lambda _i: self.set_view("strip"))   # open the frame
+        self.gallery.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.gallery.customContextMenuRequested.connect(lambda pos: self._frame_menu(pos, self.gallery))
+
         self.cards = QWidget()                        # one RollCard per roll (and one for single frames)
         self.cards_lay = QVBoxLayout(self.cards)
         self.cards_lay.setContentsMargins(0, 0, 0, 0)
@@ -4093,7 +4598,7 @@ class MainWindow(QMainWindow):
         left_lay.addWidget(cards_scroll, 1)
         self.left = QWidget()
         self.left.setLayout(left_lay)
-        self.left.setFixedWidth(280)
+        self.left.setFixedWidth(LEFT_W)
 
         # ---- Center: title, preview, Edit Crop
         self.title = QLabel("")
@@ -4123,6 +4628,7 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()          # page 0: welcome, page 1: preview
         self.stack.addWidget(self._build_welcome())
         self.stack.addWidget(self.preview)
+        self.stack.addWidget(self.gallery)     # page 2: the Grid view
         self.toolbar = QWidget()
         tb = FlowLayout(self.toolbar, spacing=6)
         copy_btn = button("Copy", self.copy_settings, "tool")
@@ -4209,17 +4715,24 @@ class MainWindow(QMainWindow):
             b.setCheckable(True)
             b.setToolTip(tip)
             self.ratio_btns[name] = b
-        self.ratio_btns["Free"].setChecked(True)
-        turn = IconButton(_icon_orientation, None, self.crop_turn, "Turn: portrait ↔ landscape")
-        turn.setObjectName("tool")
-        turn.setMinimumHeight(0)
-        turn.setFixedSize(30, 26)
+        self.ratio_btns["Original"].setChecked(True)
+        crop_tiles = []
+        for draw, arg, slot, tip in [(_icon_rotate, False, lambda: self.rotate(+1), "Rotate left"),
+                                     (_icon_mirror, None, self.mirror, "Flip left to right"),
+                                     (_icon_rotate, True, lambda: self.rotate(-1), "Rotate right"),
+                                     (_icon_orientation, None, self.crop_turn, "Turn: portrait ↔ landscape")]:
+            tile = IconButton(draw, arg, slot, tip)
+            tile.setObjectName("tool")
+            tile.setMinimumHeight(0)
+            tile.setFixedSize(30, 26)
+            crop_tiles.append(tile)
+        *self.crop_turn_btns, turn = crop_tiles
         reset = button("Reset", self.crop_restore, "tool")
         reset.setToolTip("Back to the frame's own crop: auto crop when new frames get it, else none")
         apply_ = button("Apply", self.toggle_crop, "tool")
         apply_.setToolTip(f"Apply the crop ({keys.RETURN}); Esc cancels")
         apply_.setProperty("go", True)               # Apply: the step that finishes
-        tbc.addWidget(tool_plate([list(self.ratio_btns.values()), [turn, reset], [apply_]]))
+        tbc.addWidget(tool_plate([list(self.ratio_btns.values()), self.crop_turn_btns, [turn, reset], [apply_]]))
         center.addWidget(self.toolbar_crop)
         self.toolbar_crop.setVisible(False)
         self.toolbar_exif = QWidget()                 # the Exif tab's actions under the photo
@@ -4238,6 +4751,7 @@ class MainWindow(QMainWindow):
         # ---- Right: the panels
         right = QVBoxLayout()
         right.setSpacing(14)
+        right.setContentsMargins(0, 0, 0, 0)              # the panels meet the column's edges, as on the left
 
         p, lay = panel()                                  # the frame: turn, flip, crop, straighten
         lay.setSpacing(12)
@@ -4356,10 +4870,10 @@ class MainWindow(QMainWindow):
         right_w = QWidget()
         right_w.setLayout(right)
         scroll = QScrollArea()          # the column scrolls if the window is short
-        right_w.setFixedWidth(360 - 10)                # the scrollbar's room is kept: nothing reflows when it appears
+        right_w.setFixedWidth(RIGHT_W - SCROLL_ROOM)       # the scrollbar's room is kept: nothing reflows when it appears
         scroll.setWidget(right_w)
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(360)
+        scroll.setFixedWidth(RIGHT_W)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.NoFrame)
 
@@ -4368,7 +4882,7 @@ class MainWindow(QMainWindow):
         self.exif_panel.edited.connect(self.on_exif_edited)
         self.exif_panel.apply_fields.connect(self.on_exif_apply)
         exif_scroll = QScrollArea()
-        self.exif_panel.setFixedWidth(360 - 10)
+        self.exif_panel.setFixedWidth(RIGHT_W - SCROLL_ROOM)
         exif_scroll.setWidget(self.exif_panel)
         exif_scroll.setWidgetResizable(True)
         exif_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -4376,7 +4890,7 @@ class MainWindow(QMainWindow):
         self.right_stack = QStackedWidget()
         self.right_stack.addWidget(scroll)
         self.right_stack.addWidget(exif_scroll)
-        self.right_stack.setFixedWidth(360)
+        self.right_stack.setFixedWidth(RIGHT_W)
         self.right_stack.setVisible(False)            # appears with the first pictures
         self._exif_clipboard: dict | None = None
 
@@ -4386,11 +4900,16 @@ class MainWindow(QMainWindow):
         top.addLayout(center, 1)
         top.addWidget(self.right_stack)
         self._root = root = QVBoxLayout()
-        self._root_margins = (18, 14, 18, 10)
+        # The right column's scrollbar room sits in the window's right margin, so its panels end
+        # 18 px from the edge like the rolls column on the left; the filmstrip keeps the 18.
+        self._root_margins = (18, 14, 18 - SCROLL_ROOM, 10)
         root.setContentsMargins(*self._root_margins)
         root.setSpacing(14)
         root.addLayout(top, 1)
-        root.addWidget(self.grid)
+        strip_row = QHBoxLayout()
+        strip_row.setContentsMargins(0, 0, SCROLL_ROOM, 0)
+        strip_row.addWidget(self.grid)
+        root.addLayout(strip_row)
         w = QWidget()
         w.setLayout(root)
 
@@ -4403,7 +4922,7 @@ class MainWindow(QMainWindow):
         self.main_stack.addWidget(self.bindings_page)
         self.main_stack.addWidget(self.settings_page)
         tabs = QHBoxLayout()
-        tabs.setContentsMargins(18, 10, 18, 0)
+        tabs.setContentsMargins(18, 10, 18 - SCROLL_ROOM, 0)   # like the columns below: Export over the panels
         tabs.setSpacing(0)
         self.tab_plate = plate = QFrame()
         plate.setObjectName("tabPlate")
@@ -4419,6 +4938,11 @@ class MainWindow(QMainWindow):
             b.setFocusPolicy(Qt.NoFocus)
             b.clicked.connect(lambda _=False, i=i: self.set_tab(i))
             b.setCursor(Qt.PointingHandCursor)
+            if text:                                  # room for the name in bold (the chosen tab's)
+                bold = QFont(b.font())
+                bold.setPixelSize(12)
+                bold.setWeight(QFont.DemiBold)
+                b.setMinimumWidth(QFontMetrics(bold).horizontalAdvance(text) + 20)
             plate_lay.addWidget(b)
             self.tab_buttons.append(b)
         self.tab_buttons[0].setChecked(True)
@@ -4432,7 +4956,7 @@ class MainWindow(QMainWindow):
         self.save_btn.setObjectName("tab")
         self.save_btn.rest_color = COLORS["text"]    # brighter than the tab names: it is an action
         plate_lay.addWidget(self.save_btn)
-        plate.setFixedWidth(280)                      # as wide as the rolls column under it
+        plate.setMinimumWidth(LEFT_W)                    # as wide as the rolls column under it, or as its names need
         tabs.addWidget(plate, 0, Qt.AlignVCenter)
         tabs.addSpacing(22)                           # the gaps of the columns below: the name sits over the photo
         tabs.addWidget(self.title_box, 1)
@@ -4451,14 +4975,14 @@ class MainWindow(QMainWindow):
         self.export_more.setFixedSize(36, 36)
         self.export_wrap = QWidget()                  # one control, as wide as the right column below it
         wrap = QHBoxLayout(self.export_wrap)
-        wrap.setContentsMargins(11, 0, 21, 0)         # the edges of the panels below, not the column's scroll margins
+        wrap.setContentsMargins(0, 0, SCROLL_ROOM, 0)  # the edges of the panels below, not their scrollbar room
         wrap.setSpacing(1)
         wrap.addWidget(self.export_btn)
         wrap.addWidget(self.export_more)
         keep = self.export_wrap.sizePolicy()
         keep.setRetainSizeWhenHidden(True)            # hidden, it still holds its space: the tab row never jumps
         self.export_wrap.setSizePolicy(keep)
-        self.export_wrap.setFixedWidth(360)            # the right column's width
+        self.export_wrap.setFixedWidth(RIGHT_W)            # the right column's width
         self.export_wrap.setVisible(False)            # appears with the first pictures
         tabs.addWidget(self.export_wrap)
         self.backdrop = outer = Backdrop()
@@ -4579,14 +5103,17 @@ class MainWindow(QMainWindow):
             col.addWidget(p)
             return lay
 
-        def row(lay, name: str, about: str, *controls) -> QLabel:
-            """One setting: its name and a line about it on the left, its control(s) on the right."""
+        def row(lay, name: str, about: str, *controls, tip: str = "") -> QLabel:
+            """One setting: its name and one short line about it on the left (never wrapped: the
+            longer story is `tip`, on hover), its control(s) on the right."""
             text = QVBoxLayout()
             text.setSpacing(2)
             n = QLabel(name)
             a = QLabel(about)
             a.setObjectName("rollSub")
-            a.setWordWrap(True)
+            a.setProperty("settingAbout", True)
+            for w in (n, a):
+                w.setToolTip(tip)
             text.addWidget(n)
             text.addWidget(a)
             r = QHBoxLayout()
@@ -4614,14 +5141,16 @@ class MainWindow(QMainWindow):
         flat_btn.setToolTip("A photo of your bare light panel, shot with the same lens and aperture as the scans")
         self.flat_clear = button("Remove", self.clear_flat)
         self.flat_clear.setVisible(False)
-        self._flat_about = "Evens out the light and removes dark corners on every scan."
-        self.flat_label = row(lay, "Flat field", self._flat_about, flat_btn, self.flat_clear)
+        self._flat_about = "Evens out the light on every scan."
+        self.flat_label = row(lay, "Flat field", self._flat_about, flat_btn, self.flat_clear,
+                              tip="A photo of your bare light panel evens out the light and removes dark corners")
         self.light_tabs = SlideTabs(["White", "RGB"])
         self.light_tabs.setFixedWidth(150)
         self.light_tabs.select(1 if pref("light") == "rgb" else 0, animate=False)
         self.light_tabs.chosen.connect(lambda i: self.set_light("rgb" if i else "white"))
-        row(lay, "Scanning light", "White: a broadband light panel. RGB: separate red, green and blue LEDs. "
-            "The conversion separates the film's colours to match.", self.light_tabs)
+        row(lay, "Scanning light", "Your light panel: white or RGB LEDs.", self.light_tabs,
+            tip="White: a broadband light panel. RGB: separate red, green and blue LEDs. "
+                "The conversion separates the film's colours to match")
 
         # Look
         lay = section("Look")
@@ -4634,27 +5163,43 @@ class MainWindow(QMainWindow):
                     g.card._paint_state()
             self._refresh_stock_needed()
         self.accent_picker.chosen.connect(set_accent)
-        row(lay, "Accent", "The colour that marks what is chosen: selection, the main buttons, progress.",
-            self.accent_picker)
+        row(lay, "Accent", "The colour of selections and buttons.", self.accent_picker,
+            tip="The colour that marks what is chosen: selection, the main buttons, progress")
+
+        def vintage(on: bool):
+            apply_theme(on)
+            self.accent_picker.setEnabled(not on)       # the vintage look keeps its own navy
+            for g in self.groups:
+                if g.card:
+                    g.card._paint_state()
+            self._refresh_stock_needed()
+            self.update_nav()                           # the photo's name is drawn in the theme's colours
+            self.statusBar().showMessage("Vintage theme on." if on else "Vintage theme off.", 3000)
+        self.pref_vintage = switch("vintage", vintage)
+        self.accent_picker.setEnabled(not pref("vintage"))
+        row(lay, "Vintage theme", "Looks like a lab scanner from 2000.", self.pref_vintage,
+            tip="The whole app takes the grey, bevelled look of the software on a minilab scanner of the time")
 
         # New frames
         lay = section("New frames")
         self.pref_autocrop = switch("auto_crop_new")
-        row(lay, "Auto crop", "Crop the film border away on every frame you add (and after Reset).", self.pref_autocrop)
+        row(lay, "Auto crop", "Crops the border off new frames.", self.pref_autocrop,
+            tip="Crop the film border away on every frame you add (and after Reset)")
 
         # While working
         lay = section("While working")
         self.pref_warnings = switch("scan_warnings", lambda _on: self.update_nav())
-        row(lay, "Scan warnings", "Say so next to the file name when a scan is very dark or blown out.", self.pref_warnings)
+        row(lay, "Scan warnings", "Flags very dark or blown-out scans.", self.pref_warnings,
+            tip="Say so next to the file name when a scan is very dark or blown out")
         self.pref_pro = switch("pro", self._pro_changed)
-        row(lay, "Pro toolbar", "A strip above the photo: histogram, clipping, colour samplers, loupe and colour mask.",
-            self.pref_pro)
+        row(lay, "Pro toolbar", "Histogram and tools above the photo.", self.pref_pro,
+            tip="A strip above the photo: histogram, clipping, colour samplers, loupe and colour mask")
         def gpu(on: bool):
             engine.USE_GPU = on
             self.request_preview()
         self.pref_gpu = switch("gpu", gpu)
-        row(lay, "Graphics card", "Render the preview and zoom on the graphics card: smoother editing. "
-            "Off uses the processor only; exports always do.", self.pref_gpu)
+        row(lay, "GPU acceleration", "Smoother preview and zoom.", self.pref_gpu,
+            tip="Render the preview and zoom on the graphics card. Off uses the processor only; exports always do")
         self.pref_border = switch("border", lambda _on: self._update_border())
         self.border_width = QSpinBox()
         self.border_width.setRange(1, 2000)
@@ -4667,8 +5212,8 @@ class MainWindow(QMainWindow):
             set_pref("border_px", v)
             self._update_border()
         self.border_width.valueChanged.connect(border_px)
-        row(lay, "White border", "A white border around the photo, like a print's. O shows or hides it. "
-            "Its width is in pixels of the exported file.", self.border_width, self.pref_border)
+        row(lay, "White border", "A print-style border. O toggles it.", self.border_width, self.pref_border,
+            tip="A white border around the photo, like a print's. Its width is in pixels of the exported file")
 
         # Exif presets
         lay = section("Exif presets")
@@ -4678,9 +5223,9 @@ class MainWindow(QMainWindow):
             dlg = exif_panel.PresetDialog(self, what, store.presets[kind])
             if dlg.exec():
                 store.set(kind, dlg.names())
-        row(lay, "Cameras", "The cameras offered when you fill in a roll's details.",
+        row(lay, "Cameras", "Offered in a roll's details.",
             button("Edit…", lambda: edit("cameras", "Camera Presets")))
-        row(lay, "Lenses", "The lenses offered when you fill in a roll's details.",
+        row(lay, "Lenses", "Offered in a roll's details.",
             button("Edit…", lambda: edit("lenses", "Lens Presets")))
 
         # About
@@ -4714,9 +5259,15 @@ class MainWindow(QMainWindow):
         saved = pref("flat_field")                    # the flat field of last time, if the photo is still there
         if saved and Path(saved).exists():
             self.flat_field = saved
-            self.flat_label.setText(f"{Path(saved).name}  ·  {self._flat_about}")
+            self.flat_label.setText(self._flat_text(saved))
             self.flat_clear.setVisible(True)
         return scroll
+
+    @staticmethod
+    def _flat_text(path: str) -> str:
+        """The flat field in use, on one line: a long file name is shortened in the middle."""
+        name = Path(path).name
+        return f"Using {name if len(name) <= 26 else name[:12] + '…' + name[-12:]}"
 
     def choose_flat(self):
         exts = " ".join(f"*{x}" for x in sorted(engine.IMAGE_EXTENSIONS))
@@ -4727,7 +5278,7 @@ class MainWindow(QMainWindow):
     def set_flat(self, path: str | None):
         self.flat_field = path
         set_pref("flat_field", path or "")
-        self.flat_label.setText(f"{Path(path).name}  ·  {self._flat_about}" if path else self._flat_about)
+        self.flat_label.setText(self._flat_text(path) if path else self._flat_about)
         self.flat_clear.setVisible(bool(path))
         self._apply_lens_to_all()
 
@@ -4822,11 +5373,6 @@ class MainWindow(QMainWindow):
         line(light, "shadow_tone", "Shadows", -1.0, 1.0)
         line(light, "white_point", "Whites", -1.0, 1.0)
         line(light, "black_point", "Blacks", -1.0, 1.0)
-        light.addSpacing(10)
-        recalc = button("Re-measure Inside Crop", self.recalc)
-        recalc.setToolTip("Measure the film again using only the area inside the crop, then Auto WB. "
-                          "Helps when the film border or a light leak threw the colours off")
-        light.addWidget(recalc)
         light.addStretch(1)
 
         # Color: the mixer (a colour, then its hue, saturation, luminance) and the two casts
@@ -4913,7 +5459,7 @@ class MainWindow(QMainWindow):
         look = QHBoxLayout()                       # the print look: a paper or a minilab scanner's rendering
         look.setContentsMargins(0, 0, 0, 0)
         look_name = QLabel("Print look")
-        look_name.setStyleSheet(f"color: {COLORS['muted']}; font-size: 12px;")   # like a slider's name
+        look_name.setObjectName("lookName")        # like a slider's name
         look_name.setFixedWidth(LineSlider.LABEL_W)
         look.addWidget(look_name)
         self.paper_box = exif_panel.ChevronCombo()
@@ -5071,9 +5617,10 @@ class MainWindow(QMainWindow):
         self._refresh_group_item(g)
         self._fit_left_column()
         self.right_stack.setVisible(True)
-        self.grid.setVisible(True)
+        self.grid.setVisible(self.view_mode == "strip")
         self.export_wrap.setVisible(self.main_stack.currentIndex() == 0)
-        self.stack.setCurrentIndex(1)
+        self._mark_view()
+        self.stack.setCurrentIndex(2 if self.view_mode == "grid" else 1)
         self._update_toolbars()
 
     def _add_photo(self, g: Group, f: Path):
@@ -5135,15 +5682,16 @@ class MainWindow(QMainWindow):
         bar.setValue(min(top, max(bar.value(), bottom - view)))
 
     # ----- Removing frames and rolls (from the list only: files on disk are never touched) ------
-    def _frame_menu(self, pos):
-        if not self.grid.itemAt(pos):
+    def _frame_menu(self, pos, view=None):
+        view = view or self.grid
+        if not view.indexAt(pos).isValid():
             return
         n = len(self.grid.selectedItems())
         m = QMenu(self)
         m.addAction("Export Selected…", lambda: self.open_export(selected_only=True))
         m.addSeparator()
         m.addAction(f"Remove {n} Frames from List" if n > 1 else "Remove Frame from List", self.remove_selected_frames)
-        m.exec(self.grid.viewport().mapToGlobal(pos))
+        m.exec(view.viewport().mapToGlobal(pos))
 
     def _group_menu(self, g: Group, pos):
         m = QMenu(self)
@@ -5191,7 +5739,7 @@ class MainWindow(QMainWindow):
         if g.kind == "roll":
             g.analyzed = False
             self.analyze_roll(g)                     # the roll's baseline was measured with those frames
-        self.statusBar().showMessage(f"Removed {len(gone)} frame(s) from the list. The files are untouched.", 4000)
+        self.statusBar().showMessage(f"Removed {len(gone)} frame(s); files untouched.", 4000)
 
     def confirm_remove_group(self, g: Group):
         """The trash (or the right-click menu): ask first, then take the roll out of the list."""
@@ -5238,6 +5786,9 @@ class MainWindow(QMainWindow):
         self.preview.set_image(None)
         self.preview.setText("")
         self.title.setText("")
+        self._detail.clear()                      # nothing open: no full-resolution picture is kept
+        self.view_mode = "strip"
+        self._mark_view()
         self.stack.setCurrentIndex(0)
         self.right_stack.setVisible(False)
         self.grid.setVisible(False)
@@ -5320,7 +5871,8 @@ class MainWindow(QMainWindow):
         return data if photos else None
 
     def offer_restore(self, ask=None):
-        """At start: the work a crash left behind, else the saved session, each only if there is one.
+        """At start, one question at most: the work a crash left behind (it is newer than any save),
+        else the saved session. Start Fresh means fresh: the other one is not offered after it.
         `ask(text, detail)` -> True to restore (a dialog; tests pass their own)."""
         ask = ask or self._ask_restore
         saved = self.saved_session()
@@ -5332,7 +5884,7 @@ class MainWindow(QMainWindow):
                 self.restore_session(crashed)
                 self._saved_text = self._session_text(saved) if saved else ""
                 self._update_saved_mark()
-                return
+            return
         if saved:
             n = sum(len(g.get("photos", [])) for g in saved.get("groups", []))
             rolls = len(saved.get("groups", []))
@@ -5413,6 +5965,10 @@ class MainWindow(QMainWindow):
                     pass
                 photo.settings.flat_field = self.flat_field
                 photo.settings.light = pref("light")       # the setup of now, not of last time
+                if photo.settings.auto_rect and not engine.auto_crop_current(photo.settings):
+                    photo.settings.auto_rect, photo.settings.auto_key = None, ""   # found by an older detection
+                if "stock" not in e.get("settings", {}):   # saved before the film's name was kept
+                    photo.settings.stock = g.stock.get("displayName", "") if g.stock else ""
                 photo.exif = dict(e.get("exif") or {})
                 auto = engine.Settings()                         # undo still leads back to the automatic conversion
                 for f in NOT_EDITS:
@@ -5508,6 +6064,7 @@ class MainWindow(QMainWindow):
         if self.preview.crop_mode:
             self.toggle_crop(apply=False)
         self._leave_frame()
+        self._drop_detail()
         for ph in self.photos:          # items of the previous group are about to be deleted
             ph.item = None
         self.group, self.photos, self.current = g, g.photos, None
@@ -5704,16 +6261,19 @@ class MainWindow(QMainWindow):
             self.roll_progress.hide()
             self.statusBar().showMessage(f"Roll analysis failed: {result}")
         else:
-            floors, ceils, slope, outliers, axis, members, wb = result
+            per_frame, outliers, axis, members, wb = result
             g.analyzed, g.outliers = True, sum(outliers)
-            unusual = {ph for ph, out in zip(members, outliers) if out}
+            baseline = {ph: (base, out) for ph, base, out in zip(members, per_frame, outliers)}
             for ph in g.photos:
                 st = ph.settings
                 st.raw_wb = wb                    # every frame of the roll decodes on the same white balance
-                if ph in unusual:      # far from the rest of the roll: its own measurement fits it better
+                base, unusual = baseline.get(ph, (None, True))
+                trust = base[3] if base else 0.0
+                if unusual or trust <= 0.0:   # far from the rest of the roll: its own measurement fits it better
                     st.roll_floors = st.roll_ceils = st.roll_axis = st.roll_slope = None
-                else:
-                    st.roll_floors, st.roll_ceils, st.roll_axis, st.roll_slope = floors, ceils, axis, slope
+                else:                  # the roll, read near this frame's exposure, as far as it trusts it
+                    st.roll_floors, st.roll_ceils, st.roll_slope = base[:3]
+                    st.roll_axis = axis if trust >= ROLL_AXIS_TRUST else None
                 self.render_thumb(ph)
             if self.current in g.photos:
                 self.request_preview()
@@ -5741,7 +6301,7 @@ class MainWindow(QMainWindow):
             return
         self._thumb_busy.add(p)
         st = p.settings.copy()
-        self.pool.start(Job(lambda: engine.thumbnail(p.path, st, THUMB_SIZE * 2),
+        self.pool.start(Job(lambda: engine.thumbnail(p.path, st, GRID_RENDER),   # big enough for the Grid view
                             lambda r: self.signals.thumb.emit(p, r)))
 
     def on_thumb(self, p: Photo, result):
@@ -5772,8 +6332,13 @@ class MainWindow(QMainWindow):
     def paint_thumb(self, p: Photo):
         if p.thumb is None or p.item is None:
             return
+        src = to_pixmap(p.thumb)
+        # the Grid view's picture: the render, no larger than GRID_RENDER (the preview's 1600 px is plenty more)
+        big = src if max(src.width(), src.height()) <= GRID_RENDER else \
+            src.scaled(GRID_RENDER, GRID_RENDER, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        p.item.setData(Qt.UserRole, big)
         # twice the pixels of its size on screen: sharp on a Retina display, and when it grows
-        pix = to_pixmap(p.thumb).scaled(THUMB_SIZE * 2, THUMB_H * 2, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        pix = src.scaled(THUMB_SIZE * 2, THUMB_H * 2, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         pix.setDevicePixelRatio(2)
         if p in self.photos:                              # the frame number in a small corner tag
             painter = QPainter(pix)
@@ -5785,7 +6350,7 @@ class MainWindow(QMainWindow):
             w = painter.fontMetrics().horizontalAdvance(text) + 10
             tag = QRectF(4, pix.height() / 2 - 18, w, 14)
             painter.fillRect(tag, QColor(0, 0, 0, 170))
-            painter.setPen(QColor(COLORS["text"]))
+            painter.setPen(QColor("#d8d8dc"))                 # light on the dark tag, in any theme
             painter.drawText(tag, Qt.AlignCenter, text)
             painter.end()
         p.item.setIcon(QIcon(pix))
@@ -5802,6 +6367,8 @@ class MainWindow(QMainWindow):
             return
         if self.photos[row] is not self.current:
             self._leave_frame()
+            self._drop_detail()
+            self._prefetch_timer.start()                  # rendered ahead once you rest on the new frame
         self.current = self.photos[row]
         self.preview.samplers = self.current.samplers
         if self._hires_key != self._settings_key(self.current):
@@ -5854,7 +6421,7 @@ class MainWindow(QMainWindow):
         n = len(self.photos)
         if self.current:
             # the frame (the roll's name is on the left already), then how the scan was exposed
-            muted, text = COLORS["muted"], COLORS["text"]
+            muted, text = COLORS["muted"], COLORS["on_bg"]
             gap = "&nbsp;&nbsp;&nbsp;"
             icons = (Path(__file__).parent / "icons").as_posix()
             exposure = "".join(
@@ -6130,7 +6697,7 @@ class MainWindow(QMainWindow):
         fields = [f for k in keys for f in SYNC_GROUPS[k][1]]
         samplers = "samplers" in keys and pref("pro")
         if not fields and not samplers:
-            self.statusBar().showMessage("Nothing to sync: tick something in Sync's options (the arrow beside Sync).", 5000)
+            self.statusBar().showMessage("Nothing to sync: tick something in Sync's options.", 5000)
             return
         if self._history_timer.isActive():        # this frame's edit in progress counts
             self._history_timer.stop()
@@ -6171,6 +6738,7 @@ class MainWindow(QMainWindow):
             self._thumb_timer.start()             # the other selected frames' thumbnails, while you edit
         self._settle_timer.start()
         self._history_timer.start()
+        self._prefetch_timer.start()           # the full resolution of this edit, once editing rests
         self._stale_thumb = self.current       # until a full render of this edit has painted it
 
     def _render_key(self, st: engine.Settings, size: int, uncropped: bool) -> tuple:
@@ -6328,7 +6896,7 @@ class MainWindow(QMainWindow):
 
     def _transform_shown(self, t: QTransform):
         """Turn/flip the picture on screen right away; the real render replaces it shortly."""
-        if self.preview.source is not None and not self.preview.crop_mode:
+        if self.preview.source is not None:      # while cropping the picture is uncropped: it turns as it is
             self.preview.set_image(self.preview.source.transformed(t, Qt.SmoothTransformation), fade=True)
             if t.m11() < 0 or abs(t.m12()) > 0.5:     # mirrored or turned: a live tilt changes direction
                 self._rendered_angle = -self._rendered_angle if t.m11() < 0 else self._rendered_angle
@@ -6502,6 +7070,16 @@ class MainWindow(QMainWindow):
                 self._pending_batch.add(ph)
                 self._dirty_thumbs.add(ph)
         self._notice_batch(len(frames))
+        pv = self.preview
+        if pv.crop_mode:                          # the frame being drawn turns with the picture
+            def qturn(q):
+                if q is None:
+                    return None
+                x0, y0, x1, y1 = turn(q.getCoords())
+                return QRectF(QPointF(x0, y0), QPointF(x1, y1))
+            pv.crop, pv.format_area, self._crop_seed = qturn(pv.crop), qturn(pv.format_area), qturn(self._crop_seed)
+            pv.ratio = 1 / pv.ratio if pv.ratio else None
+            self._crop_original = 1 / self._crop_original if self._crop_original else None
         self._transform_shown(QTransform().rotate(-90 * quarter_turns))
         self.edited()
         self._history_timer.stop()                # a turn is one undo step of its own, however quick
@@ -6521,6 +7099,10 @@ class MainWindow(QMainWindow):
                 self._pending_batch.add(ph)
                 self._dirty_thumbs.add(ph)
         self._notice_batch(len(frames))
+        pv = self.preview
+        if pv.crop_mode:                          # the frame being drawn flips with the picture
+            qflip = lambda q: None if q is None else QRectF(1 - q.right(), q.top(), q.width(), q.height())
+            pv.crop, pv.format_area, self._crop_seed = qflip(pv.crop), qflip(pv.format_area), qflip(self._crop_seed)
         self._transform_shown(QTransform().scale(-1, 1))
         self.edited()
         self._history_timer.stop()                # a flip is one undo step of its own
@@ -6698,7 +7280,7 @@ class MainWindow(QMainWindow):
             return
         for p in self.group.photos:
             self._apply_exif(p, self._exif_clipboard)
-        self.statusBar().showMessage(f"EXIF pasted onto all {len(self.group.photos)} frames of {self.group.name}.")
+        self.statusBar().showMessage(f"EXIF pasted onto {len(self.group.photos)} frames.")
         self.refresh_exif()
 
     def exif_to_roll(self):
@@ -6728,7 +7310,7 @@ class MainWindow(QMainWindow):
 
     # ----- Zoom -------------------------------------------------------------
     def _settings_key(self, p: Photo):
-        return (id(p), repr(p.settings))
+        return (id(p), str(p.path), repr(p.settings))   # the path too: a new frame may reuse an id
 
     def _update_zoom_100(self):
         """The zoom at which one scan pixel is one screen pixel (refined once the full render arrives)."""
@@ -6756,9 +7338,91 @@ class MainWindow(QMainWindow):
             rect = st.crop or (st.auto_rect if st.auto_crop else None) or (0.0, 0.0, 1.0, 1.0)
             long_px = self._src_long[p.path] * max(rect[2] - rect[0], rect[3] - rect[1])
             frac = pref("border_px") / long_px if long_px else 0.0
-        if abs(frac - pv.border) > 1e-9:
-            pv.border = frac
+            whole = pref("border_px") / self._src_long[p.path] if self._src_long[p.path] else 0.0
+        else:
+            whole = 0.0
+        if abs(frac - pv.border) > 1e-9 or abs(whole - pv.border_whole) > 1e-9:
+            pv.border, pv.border_whole = frac, whole
             pv.update()
+
+    # ----- Views: Strip (one photo over the filmstrip) or Grid (the whole roll) ------------
+    def set_view(self, mode: str):
+        """The bottom bar's view switch. Grid shows the frames where the photo was; the filmstrip
+        steps aside (it would show the same). The panels stay: they edit the selected frames."""
+        if mode == self.view_mode or (mode == "grid" and not self.groups):
+            self._mark_view()
+            return
+        pv = self.preview
+        if mode == "grid":
+            if pv.crop_mode:
+                self.toggle_crop(apply=False)
+            if pv.heal_mode:
+                self.toggle_heal()
+            if pv.area_mode:
+                self.toggle_heal_area()
+            if pv.picking:
+                self.stop_pick()
+            if self._fullscreen:
+                self.toggle_fullscreen()
+        self.view_mode = mode
+        grid = mode == "grid"
+        self.stack.setCurrentIndex(2 if grid else 1)
+        self._fade_in(self.stack.currentWidget())
+        self.grid.setVisible(not grid and bool(self.groups))
+        self._update_toolbars()
+        self._mark_view()
+        if grid:
+            self.gallery.setFocus()
+            if self.current is not None and self.current.item is not None:
+                self.gallery.scrollTo(self.grid.indexFromItem(self.current.item), QAbstractItemView.PositionAtCenter)
+        else:
+            pv.setFocus()
+            self._center_current()
+            self.request_preview()
+
+    def _fade_in(self, w: QWidget, ms: int = 220):
+        """The view that comes in fades up from the window behind it instead of appearing at once."""
+        old = getattr(self, "_view_fade", None)
+        if old is not None and old.state() == QPropertyAnimation.Running:   # switched again mid-fade
+            old.stop()
+            self._view_fade_w.setGraphicsEffect(None)
+        effect = QGraphicsOpacityEffect(w)
+        effect.setOpacity(0.0)
+        w.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", self)
+        anim.setDuration(ms)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        anim.finished.connect(lambda: w.setGraphicsEffect(None))   # no effect left to slow its painting
+        self._view_fade, self._view_fade_w = anim, w
+        anim.start()
+
+    def _mark_view(self):
+        if not hasattr(self, "view_btns"):
+            return
+        mode = getattr(self, "view_mode", "strip")     # the window may still be being built
+        for name, b in self.view_btns.items():
+            self._mark(b, name == mode)
+            b.setEnabled(bool(getattr(self, "groups", None)))
+        self.grid_size.setVisible(mode == "grid")
+        bar = self.statusBar()
+        if isinstance(bar, StatusBar):
+            bar._place()                                # its width changed with the size slider
+
+    def _set_grid_cell(self, w: int | None = None):
+        """The Grid view's cells: about `w` px wide (the size slider), stretched a little so the
+        columns fill the width evenly; as tall as a 3:2 frame needs, with room for its marks."""
+        if w is not None:
+            self._grid_cell = w
+        g = self.gallery
+        # the room left of a scrollbar (it comes and goes with the rows), less a few px Qt keeps
+        room = g.width() - g.verticalScrollBar().sizeHint().width() - 8
+        cols = max(1, room // self._grid_cell)
+        cw = max(self._grid_cell, room // cols) if room > self._grid_cell else self._grid_cell
+        if g.gridSize().width() != cw:
+            g.setGridSize(QSize(cw, round(cw * 2 / 3) + 6))
+            g.doItemsLayout()
 
     # ----- Pro toolbar -----------------------------------------------------
     PRO_TOOLS = ("clipping", "sampling", "loupe", "mask")
@@ -6825,12 +7489,65 @@ class MainWindow(QMainWindow):
                 self._request_hires()
 
     def _release_detail(self):
-        """Free the full-resolution render once nothing at fit needs it (the loupe went away)."""
+        """Nothing at fit needs the full-resolution render any more (the loupe went away): set it aside."""
+        if self.preview.zoom <= 1.0 and not self._fullscreen and not self._loupe_wants_detail():
+            self._park_detail()
+
+    DETAIL_KEEP = 3           # full-resolution renders kept: the frames looked at last
+    PREFETCH_MS = 1200        # resting on a frame this long renders its full resolution ahead of a zoom
+
+    def _keep_detail(self, key, pix: QPixmap):
+        self._detail[key] = pix
+        self._detail.move_to_end(key)
+        while len(self._detail) > self.DETAIL_KEEP:
+            self._detail.popitem(last=False)
+
+    def _park_detail(self):
+        """Back at fit: the full-resolution render leaves the screen but is kept, with the decoded
+        scan, so zooming in again on this frame is instant (or, after an edit, skips the decode)."""
         pv = self.preview
-        if pv.zoom <= 1.0 and not self._fullscreen and not self._loupe_wants_detail() \
-                and (pv.hires is not None or self._hires_key is not None):
-            pv.hires, self._hires_key = None, None
-            self.zoom_pool.start(Job(engine.release_cache, lambda r: None))
+        if pv.hires is not None and self._hires_key is not None:
+            self._keep_detail(self._hires_key, pv.hires)
+        pv.hires, self._hires_key = None, None
+
+    def _unpark_detail(self) -> bool:
+        """Put the kept render of this frame back on screen when it still shows this edit."""
+        key = self._settings_key(self.current) if self.current else None
+        pix = self._detail.get(key) if key else None
+        if pix is None:
+            return False
+        self._detail.move_to_end(key)
+        self.preview.hires, self._hires_key = pix, key
+        return True
+
+    def _drop_detail(self):
+        """Another frame: this one's full-resolution render is kept (DETAIL_KEEP), its decoded scan
+        freed (the large part)."""
+        pv = self.preview
+        self._park_detail()
+        pv.fit_hires = None
+        self.zoom_pool.start(Job(engine.release_cache, lambda r: None))
+
+    def _prefetch_detail(self):
+        """Resting on a frame: render its full resolution now, quietly, so a zoom finds it ready."""
+        p, pv = self.current, self.preview
+        if (not p or self._hires_busy or pv.crop_mode or self.view_mode != "strip" or self._show_original
+                or self._show_before or self._settings_key(p) in self._detail
+                or self._hires_key == self._settings_key(p)):
+            return
+        if p.path not in self._src_long:
+            self._src_long[p.path] = engine.source_long_edge(p.path)
+        if self._src_long[p.path] and self._src_long[p.path] <= PREVIEW_SIZE * 1.25:
+            return                                    # the preview already holds about every pixel
+        self._hires_busy = self._hires_bg = True
+        key, st = self._settings_key(p), p.settings.copy()
+        self.zoom_pool.start(Job(lambda: engine.preview_full(p.path, st, background=True),
+                                 lambda r: self.signals.hires.emit(p, key, r)))
+
+    def _wants_detail(self) -> bool:
+        """The frame on screen needs its full-resolution render now (zoomed in, full view, the loupe)."""
+        pv = self.preview
+        return self.current is not None and (pv.zoom > 1.0 or self._sharp_fit_wanted() or self._loupe_wants_detail())
 
     def toggle_original(self):
         """Original (and its key): the scan before conversion, for comparing; again to go back."""
@@ -6840,7 +7557,7 @@ class MainWindow(QMainWindow):
         self.preview.reset_zoom()
         self._update_border()
         self.request_preview()
-        self.statusBar().showMessage("Original scan: before conversion." if self._show_original else "", 0 if self._show_original else 1)
+        self.statusBar().showMessage("Original scan." if self._show_original else "", 0 if self._show_original else 1)
 
     def toggle_border(self):
         """O: the white border on or off (the switch in Settings follows)."""
@@ -6867,9 +7584,7 @@ class MainWindow(QMainWindow):
                     pv.hires = None
                 self._check_loupe_detail()
                 return
-            if pv.hires is not None or self._hires_key is not None:
-                pv.hires, self._hires_key = None, None
-                self.zoom_pool.start(Job(engine.release_cache, lambda r: None))   # free the full decode
+            self._park_detail()                           # kept for zooming in again
             return
         need = pv.view_rect().width() * pv.devicePixelRatioF() > (pv.source.width() if pv.source else 0) * 1.02
         if need and self.current and self._hires_key != self._settings_key(self.current):
@@ -6877,7 +7592,18 @@ class MainWindow(QMainWindow):
 
     def _request_hires(self):
         p = self.current
-        if not p or self._hires_busy:
+        if not p:
+            return
+        if self._hires_busy:                              # a render is under way: wait for it, visibly
+            self._hires_bg = False
+            self.preview.loading = True
+            self.preview.refresh()
+            return
+        if self._unpark_detail():                         # set aside at fit and still this edit: no render
+            pv = self.preview
+            pv.fit_hires = pv.hires if pv.zoom <= 1.0 and self._sharp_fit_wanted() else None
+            self._update_zoom_100()
+            pv.refresh()
             return
         self._hires_busy = True
         self.preview.loading = True
@@ -6886,24 +7612,32 @@ class MainWindow(QMainWindow):
         self.zoom_pool.start(Job(lambda: engine.preview_full(p.path, st), lambda r: self.signals.hires.emit(p, key, r)))
 
     def on_hires(self, p: Photo, key, result):
-        self._hires_busy = False
+        self._hires_busy = self._hires_bg = False
         pv = self.preview
-        if p is not self.current or (pv.zoom <= 1.0 and not self._sharp_fit_wanted() and not self._loupe_wants_detail()):
+        pix = None
+        if not isinstance(result, str) and key == self._settings_key(p):   # still that frame's edit: kept
+            pix = to_pixmap(result)
+            self._keep_detail(key, pix)
+        if p is self.current and self._wants_detail():
+            if key != self._settings_key(p):              # edited meanwhile: render again
+                self._request_hires()
+                return
             pv.loading = False
-            self._check_loupe_detail()                    # the loupe moved on to another frame meanwhile
-            return
-        if key != self._settings_key(p):                  # edited meanwhile: render again
-            self._request_hires()
+            if pix is not None:
+                was_100 = abs(pv.zoom - pv.zoom_100) < 0.02 if pv.zoom_100 else False
+                pv.hires, self._hires_key = pix, key
+                pv.fit_hires = pv.hires if pv.zoom <= 1.0 and self._sharp_fit_wanted() else None
+                self._update_zoom_100()
+                if was_100:                               # stay at an exact 100% now that it is known
+                    pv.zoom_at(pv.zoom_100)
+            pv.refresh()
             return
         pv.loading = False
-        if not isinstance(result, str):
-            was_100 = abs(pv.zoom - pv.zoom_100) < 0.02 if pv.zoom_100 else False
-            pv.hires, self._hires_key = to_pixmap(result), key
-            pv.fit_hires = pv.hires if pv.zoom <= 1.0 and self._sharp_fit_wanted() else None
-            self._update_zoom_100()
-            if was_100:                                   # stay at an exact 100% now that it is known
-                pv.zoom_at(pv.zoom_100)
         pv.refresh()
+        if self._wants_detail():                          # the frame on screen now wants its own
+            self._request_hires()
+        elif self.current is not None and self._settings_key(self.current) not in self._detail:
+            self._prefetch_timer.start()                  # ...or will, once it has rested a moment
 
     def toggle_zoom_key(self):
         """Z: Fit <-> 100%, around the mouse when it is over the picture."""
@@ -6919,6 +7653,8 @@ class MainWindow(QMainWindow):
 
     def toggle_heal(self):
         """H: click dust specks to heal them. Each click is a search area: only what stands out is repaired."""
+        if self.view_mode == "grid" and self.current:   # a tool for the photo: open it first
+            self.set_view("strip")
         if not self.current:
             return
         on = not self.preview.heal_mode
@@ -6940,8 +7676,7 @@ class MainWindow(QMainWindow):
         self.heal_btn.style().polish(self.heal_btn)
         self._tool_lock(on, ("heal", "zoom", "escape", "undo", "redo"), self.heal_btn)
         if on:
-            self.statusBar().showMessage("Heal dust: click each speck · Alt+scroll for brush size · zoom with "
-                                         f"{self.key_for('zoom') or 'a click'} or {keys.MOD}+scroll · {self.key_for('heal') or 'the button'} or Esc when done")
+            self.statusBar().showMessage("Heal: click each speck · Alt+scroll sizes · Esc when done")
             self._ensure_uv()
         else:
             self.statusBar().clearMessage()
@@ -6969,12 +7704,14 @@ class MainWindow(QMainWindow):
             self._ensure_uv()                     # the frame or its framing changed meanwhile
             return
         queue, self._heal_queue = self._heal_queue, []
-        for pos in queue:
-            self._add_heal(pos)
+        for ph, pos in queue:                     # only clicks made on this frame
+            if ph is p:
+                self._add_heal(pos)
         self._refresh_heal_marks()
         shapes, self._area_queue = self._area_queue, []
-        for shape in shapes:
-            self._add_area(shape)
+        for ph, shape in shapes:
+            if ph is p:
+                self._add_area(shape)
         self._refresh_area_marks()
 
     def _uv_ready(self) -> bool:
@@ -6985,7 +7722,7 @@ class MainWindow(QMainWindow):
         if self._uv_ready():
             self._add_heal(pos)
         else:
-            self._heal_queue.append(pos)
+            self._heal_queue.append((self.current, pos))   # waits for this frame's map
             self._ensure_uv()
 
     def _add_heal(self, pos: QPointF):
@@ -6996,16 +7733,24 @@ class MainWindow(QMainWindow):
         self._history_timer.stop()
         self._commit_history()                    # every spot is its own undo step
         self._refresh_heal_marks()
-        self.statusBar().showMessage(f"{len(st.heal_spots)} spot(s) healed on this frame · {keys.MOD}+Z removes the last")
+        self.statusBar().showMessage(f"{len(st.heal_spots)} spot(s) healed · {keys.MOD}+Z undoes")
 
     def _brush_radius_px(self, size: float) -> float:
-        """A heal size (diameter at 1600 px of the raw scan) as a radius on screen."""
+        """A heal size (diameter in 1/1600ths of the raw scan's long edge, as NegPy heals it) as a
+        radius in shares of the picture's width on screen, so it follows the zoom and the window."""
         r = self.preview.image_rect()
-        if not self._uv_ready() or r.isEmpty():
-            return max(4.0, size / 1600 * max(r.width(), r.height()) / 2)
+        w, h = max(r.width(), 1.0), max(r.height(), 1.0)
+        a = engine.source_aspect(self.current.path) if self.current else None
+        if not self._uv_ready() or not a:         # until the map is known: as if the whole scan shows
+            return size / 1600 * max(w, h) / 2 / w
         grid = self._uv[2]
-        span = max(float(np.ptp(grid[..., 0])), float(np.ptp(grid[..., 1])), 1e-3)   # how much of the scan shows
-        return max(3.0, size / 1600 * max(r.width(), r.height()) / span / 2)
+        wn, hn = (1.0, 1.0 / a) if a >= 1 else (a, 1.0)       # the scan's sides, in long edges
+        across = (grid[:, -1] - grid[:, 0]).mean(axis=0)      # raw change across the picture's width
+        down = (grid[-1, :] - grid[0, :]).mean(axis=0)        # ...and down its height
+        per_x = float(np.hypot(across[0] * wn, across[1] * hn)) / w   # long edges per screen px
+        per_y = float(np.hypot(down[0] * wn, down[1] * hn)) / h
+        per = max(np.sqrt(per_x * per_y), 1e-9)
+        return size / 1600 / 2 / per / w
 
     def on_brush_wheel(self, direction: int):
         self.heal_size = float(min(max(self.heal_size * (1.15 if direction > 0 else 1 / 1.15), 6.0), 160.0))
@@ -7032,6 +7777,8 @@ class MainWindow(QMainWindow):
 
     def toggle_heal_area(self):
         """A: draw around a part of the photo; what looks like dust or a scratch inside it is repaired."""
+        if self.view_mode == "grid" and self.current:   # a tool for the photo: open it first
+            self.set_view("strip")
         if not self.current:
             return
         pv = self.preview
@@ -7052,8 +7799,7 @@ class MainWindow(QMainWindow):
         self._mark(self.area_btn, on)
         self._tool_lock(on, ("heal_area", "zoom", "escape", "undo", "redo"), self.area_btn)
         if on:
-            self.statusBar().showMessage("Clean area: draw around the dust or scratches · right-click an area to remove it · "
-                                         f"{keys.MOD}+Z undoes the last · {self.key_for('heal_area') or 'the button'} or Esc when done")
+            self.statusBar().showMessage("Clean: draw around dust · right-click removes · Esc when done")
             self._ensure_uv()
         else:
             self.statusBar().clearMessage()
@@ -7063,7 +7809,7 @@ class MainWindow(QMainWindow):
         if self._uv_ready():
             self._add_area(shape)
         else:
-            self._area_queue.append(shape)
+            self._area_queue.append((self.current, shape))
             self._ensure_uv()
 
     def _add_area(self, shape: list):
@@ -7080,7 +7826,7 @@ class MainWindow(QMainWindow):
         self._commit_history()                    # every area is its own undo step
         self._refresh_area_marks()
         n = len(st.heal_areas)
-        self.statusBar().showMessage(f"{n} area{'s' if n > 1 else ''} cleaned on this frame · right-click one to remove it")
+        self.statusBar().showMessage(f"{n} area{'s' if n > 1 else ''} cleaned · right-click removes")
 
     def on_area_removed(self, pos: QPointF):
         """Right-click: the area under the pointer goes (the topmost one, if they overlap)."""
@@ -7196,16 +7942,6 @@ class MainWindow(QMainWindow):
         self.on_setting_changed()
         self.statusBar().showMessage("Temp and Tint set from the spot you clicked.", 4000)
 
-    def recalc(self):
-        """Measure the film base and white point again, only inside the crop."""
-        if not self.current:
-            return
-        st = self.current.settings
-        st.analysis_rect = st.crop
-        st.cyan = st.magenta = st.yellow = 1.0
-        self.load_controls(st)
-        self.auto_wb()
-
     def reset_wb(self):
         if self.current:
             self._notice_batch(1 + len(self.selected_others()))
@@ -7228,8 +7964,8 @@ class MainWindow(QMainWindow):
 
     # ----- Crop ------------------------------------------------------------
     # Film formats, as width : height of a landscape frame (the frame's own direction is kept)
-    CROP_FORMATS = {"Free": None, "3:2": 3 / 2, "4:3": 4 / 3, "5:4": 5 / 4, "6:7": 7 / 6, "1:1": 1.0, "65:24": 65 / 24}
-    CROP_FORMATS_TIPS = {"Free": "Any shape", "3:2": "35 mm (24 × 36) and 6 × 9", "4:3": "6 × 4.5 and half frame",
+    CROP_FORMATS = {"Original": None, "Free": None, "3:2": 3 / 2, "4:3": 4 / 3, "5:4": 5 / 4, "6:7": 7 / 6, "1:1": 1.0, "65:24": 65 / 24}
+    CROP_FORMATS_TIPS = {"Original": "The frame's own shape", "Free": "Any shape", "3:2": "35 mm (24 × 36) and 6 × 9", "4:3": "6 × 4.5 and half frame",
                          "5:4": "4 × 5 and 8 × 10 sheet film", "6:7": "6 × 7 medium format", "1:1": "6 × 6 square",
                          "65:24": "Panoramic 24 × 65"}
 
@@ -7237,6 +7973,9 @@ class MainWindow(QMainWindow):
         """Hold the crop frame to a film format (keeping it upright if it is upright now)."""
         for n, b in self.ratio_btns.items():
             b.setChecked(n == name)
+        if name == "Original":
+            self.preview.set_ratio(self._crop_original, follows=True)
+            return
         ratio = self.CROP_FORMATS[name]
         if ratio:
             upright = self.preview.crop_is_portrait() if portrait is None else portrait
@@ -7278,7 +8017,7 @@ class MainWindow(QMainWindow):
         """While cropping, the photo takes the room of the rolls column, the filmstrip and the right
         column (all locked while cropping): a bigger picture to crop on."""
         self.left.setVisible(not on)
-        self.grid.setVisible(not on)
+        self.grid.setVisible(not on and self.view_mode == "strip")
         self.right_stack.setVisible(not on)
 
     def crop_restore(self):
@@ -7333,6 +8072,8 @@ class MainWindow(QMainWindow):
         p.levelled = 0.0
 
     def toggle_crop(self, apply: bool = True):
+        if self.view_mode == "grid" and self.current:   # a tool for the photo: open it first
+            self.set_view("strip")
         if not self.current:
             return
         pv = self.preview
@@ -7342,6 +8083,8 @@ class MainWindow(QMainWindow):
             if pv.heal_mode:
                 self.toggle_heal()
             pv.reset_zoom()
+            # the frame's own shape (the cropped picture on screen now): held unless another format is picked
+            self._crop_original = pv._aspect or None
             pv.crop_mode = True
             self._crop_room(True)
             c = self.current.settings.crop
@@ -7353,13 +8096,16 @@ class MainWindow(QMainWindow):
                 pv.crop = self._auto_crop_rect(self.current) or QRectF(0, 0, 1, 1)
                 self._crop_seed = pv.format_area = QRectF(pv.crop)
                 self._ensure_auto_crop(self.current)
+            for n, b in self.ratio_btns.items():
+                b.setChecked(n == ("Original" if self._crop_original else "Free"))
+            pv.ratio, pv.ratio_follows = self._crop_original, self._crop_original is not None   # no refit: it is this shape
             self.crop_btn.setText("Apply")
             self.crop_btn.setProperty("go", True)
             self._mark(self.crop_btn, False)
-            self._tool_lock(True, ("accept", "crop", "escape"))
-            self.crop_btn.setToolTip(f"Pull the corners of the frame, drag inside to move it; {keys.RETURN} applies, Esc cancels")
+            self._tool_lock(True, ("accept", "crop", "escape", "border"))   # O: the border on or off
+            self.crop_btn.setToolTip(f"Pull the corners or edges of the frame, drag inside to move it; {keys.RETURN} applies, Esc cancels")
             self._update_toolbars()
-            self.statusBar().showMessage(f"Crop: pull a corner · drag inside to move · pick a film format below · {keys.RETURN} applies · Esc cancels")
+            self.statusBar().showMessage(f"Crop: drag corners or edges · {keys.RETURN} applies · Esc cancels")
             self.request_preview()
             return
         pv.crop_mode = False                      # finish editing
@@ -7471,6 +8217,10 @@ class MainWindow(QMainWindow):
                 if not self._request_draft.get(request_id, False):
                     self._check_sharp_fit()         # full view: the full-resolution picture of this edit
                     self._check_loupe_detail()
+                    # whatever changed the frame (an edit, a roll's analysis, Auto crop arriving), its
+                    # full resolution is rendered ahead again once it rests
+                    if self._settings_key(p) not in self._detail and not self._prefetch_timer.isActive():
+                        self._prefetch_timer.start()
         self._request_angle.pop(request_id, None)
         self._request_draft.pop(request_id, None)
         self._request_key.pop(request_id, None)
@@ -7500,17 +8250,17 @@ class MainWindow(QMainWindow):
                                                    self.export_more.height() + 4)))
 
     def open_export(self, selected_only: bool = False):
-        """The export window. Several frames selected (or `selected_only`, from the filmstrip's
-        menu): "Selected (n)" is offered and chosen first."""
+        """The export window. Any frame selected is offered ("This frame", or "Selected (n)"); several
+        selected (or `selected_only`, from the filmstrip's menu) are chosen first."""
         if not self.all_photos():
             self.statusBar().showMessage("Nothing to export yet.")
             return
         sel = [self.photos[self.grid.row(i)] for i in self.grid.selectedItems()]
         extra = dict(self.export_extra)
-        offer = len(sel) if (selected_only or len(sel) > 1) else 0
-        if offer:
+        offer = len(sel)
+        if offer and (selected_only or offer > 1):
             extra["scope"] = "selection"
-        elif extra.get("scope") == "selection":
+        elif extra.get("scope") == "selection" and not offer:
             extra["scope"] = "all"
         if not extra.get("dest"):
             first = self.all_photos()[0]
@@ -7609,7 +8359,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Exporting {done} of {self._export_total}…")
         else:
             errs = f" ({self._export_errors} failed)" if self._export_errors else ""
-            self.statusBar().showMessage(f"Exported {done - self._export_errors} image(s){errs} → {self._export_dir}")
+            self.statusBar().showMessage(f"Exported {done - self._export_errors} image(s){errs}.")
             if self._export_failed:                   # say which files, and why, where it can be read
                 box = QMessageBox(self)
                 box.setIcon(QMessageBox.NoIcon)
@@ -7729,7 +8479,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("")
             return
         n = len(result)
-        self.statusBar().showMessage(f"Contact sheet of {g.name}: {n} sheet{'s' if n > 1 else ''} → {result[0].parent}")
+        self.statusBar().showMessage(f"Contact sheet: {n} sheet{'s' if n > 1 else ''} saved.")
         if reveal:
             show_in_file_manager(str(result[0] if n == 1 else result[0].parent))
 
@@ -7737,22 +8487,22 @@ class MainWindow(QMainWindow):
 # The look: a grey window with black, borderless sections; a deep purple for anything chosen.
 # Change a colour here and it changes everywhere (the stylesheet below and the painted widgets).
 COLORS = {
-    # Dark neutral greys: panels a touch lighter than the window, buttons lighter than their panel,
-    # fields recessed. Colour comes from the faders; a deep purple marks what is chosen.
-    "bg": "#0f1012",          # window (under the cutting-mat grid, see Backdrop)
-    "dots": "#26272b",        # the dots of the "dots" pattern
-    "grid_fine": "#16171a",   # the mat's thin lines, one per cell
-    "grid": "#202125",        # its stronger lines, every fourth cell
-    "panel": "#161719",       # sections
-    "panel_top": "#191a1d",   # sections: a faint fall of light
-    "field": "#0c0d0e",       # text fields: recessed below their section
-    "button": "#1f2023",      # buttons: lighter than the section they sit on (the bottom of their gradient)...
-    "button_top": "#27282c",  # ...and its top: the same fall of light gives them body
-    "button_hover": "#25262a",
-    "button_hover_top": "#2e2f34",
-    "button_down": "#151618",
-    "edge_hi": "#303136",     # the lit top edge of a raised shape
-    "edge_lo": "#070809",     # its outline; a sunken field has them the other way round
+    # Dark neutral greys: the window a mid-dark grey (the photo stands out on it), panels and
+    # buttons darker than it, buttons a touch lighter than their panel, fields recessed. Colour comes from the faders; a deep purple marks what is chosen.
+    "bg": "#1f2023",          # window (under the cutting-mat grid, see Backdrop)
+    "dots": "#34353a",        # the dots of the "dots" pattern
+    "grid_fine": "#222326",   # the mat's thin lines, one per cell
+    "grid": "#252629",        # its stronger lines, every fifth cell
+    "panel": "#0f1012",       # sections
+    "panel_top": "#121315",   # sections: a faint fall of light
+    "field": "#08090a",       # text fields: recessed below their section
+    "button": "#161719",      # buttons: lighter than the section they sit on (the bottom of their gradient)...
+    "button_top": "#1b1c1f",  # ...and its top: the same fall of light gives them body
+    "button_hover": "#1d1e21",
+    "button_hover_top": "#232428",
+    "button_down": "#0c0d0e",
+    "edge_hi": "#25262a",     # the lit top edge of a raised shape
+    "edge_lo": "#050506",     # its outline; a sunken field has them the other way round
     "track": "#33343a",       # a slider's track...
     "tick": "#38393e",        # ...the ticks standing on it...
     "fill": "#c2c2c6",        # ...its fill from zero...
@@ -7770,7 +8520,7 @@ COLORS = {
     "placeholder": "rgba(184, 184, 188, 26%)",   # what a field would hold: barely there
     "danger": "#ff5a52",      # removing something: the trash under the mouse
     "warn": "#f0a24a",        # a quiet warning (the scan itself is too dark / clipped), the batch notice
-    "line": "#222327",        # hairlines inside sections
+    "line": "#1c1d20",        # hairlines inside sections
     "accent": "#7350c8",      # deep purple: selection, focus, the main action, the progress line
     "accent_hover": "#9a80dc",
     "accent2": "#9a80dc",     # the lighter accent: an adjusted value, hover over something that is on,
@@ -7778,8 +8528,9 @@ COLORS = {
     "select": "#d8d8dc",      # a chosen plate where one is still used...
     "on_select": "#000000",   # ...with its text reversed to black
     "on_select_muted": "#55575d",
-    "raise": "#1d1e21",       # a quiet lift
+    "raise": "#141517",       # a quiet lift
     "on_accent": "#ffffff",
+    "on_bg": "#b8b8bc",       # text straight on the window (the photo's name): the body text here
 }
 ACCENT = COLORS["accent"]
 ACCENT2 = COLORS["accent2"]
@@ -7794,18 +8545,64 @@ ACCENTS = {
 }
 
 
+DARK_COLORS = dict(COLORS)    # the app's own look, before an accent or a theme changes the table
+
+# Settings › Vintage theme: the look of the software on a Fujifilm Frontier SP-3000 minilab
+# scanner, as its order screens show it (Frontier 550/570/590 brochure, SP-3000 manuals): a dark
+# teal frame, light grey panels with grey push buttons, teal header bars with white type, the
+# chosen item in pale yellow, Windows 2000 bevels and dialogs, Tahoma. Only colours, borders and
+# type change; every control stays where it is.
+VINTAGE_COLORS = {
+    "bg": "#0b6670", "dots": "#0b6670", "grid_fine": "#0b6670", "grid": "#0b6670",
+    "panel": "#c6c6c6", "panel_top": "#c6c6c6", "field": "#ffffff",
+    "button": "#c4c4c4", "button_top": "#ececec", "button_hover": "#cfcfcf", "button_hover_top": "#f4f4f4",
+    "button_down": "#f2ec8c", "edge_hi": "#ffffff", "edge_lo": "#5a6468",
+    "track": "#7a8488", "tick": "#000000", "fill": "#0e8f8c", "pointer": "#000000", "pointer_on": "#000000",
+    "knob": "#c6c6c6", "knob_edge": "#404040",
+    "text": "#000000", "soft_solid": "#000000", "muted": "#3a3a3a", "faint": "#7a7a7a",
+    "soft": "#000000", "dim": "#3a3a3a", "ghost": "#3a3a3a", "placeholder": "#7a7a7a",
+    "danger": "#c00000", "warn": "#a05a00", "line": "#8a9498",
+    "accent": "#0e8f8c", "accent_hover": "#0b6670", "accent2": "#0b6670",
+    "select": "#f2ec8c", "on_select": "#000000", "on_select_muted": "#3a3a3a",
+    "raise": "#f2ec8c", "on_accent": "#ffffff", "on_bg": "#ffffff",
+}
+THEME = "dark"                # "dark" or "vintage" (Settings)
+
+
 def apply_accent(key: str, restyle: bool = True):
-    """Make `key` the app's accent: the colour table, what widgets paint with, and the stylesheet."""
+    """Make `key` the app's accent: the colour table, what widgets paint with, and the stylesheet.
+    The vintage theme keeps its own navy: the accent applies again when it is turned off."""
     global ACCENT, ACCENT2
-    _name, accent, light, on = ACCENTS.get(key, ACCENTS["purple"])
-    COLORS.update(accent=accent, accent_hover=light, accent2=light, on_accent=on)
-    ACCENT, ACCENT2 = accent, light
-    exif_panel.ACCENT = accent
+    if THEME != "vintage":
+        _name, accent, light, on = ACCENTS.get(key, ACCENTS["purple"])
+        COLORS.update(accent=accent, accent_hover=light, accent2=light, on_accent=on)
+    ACCENT, ACCENT2 = COLORS["accent"], COLORS["accent2"]
+    exif_panel.ACCENT = ACCENT
     qapp = QApplication.instance()
     if restyle and qapp:
         qapp.setStyleSheet(make_style())
         for w in qapp.allWidgets():
+            if isinstance(w, Backdrop):
+                w._dpr = None                     # its grid tile is drawn again in the new colours
             w.update()
+
+
+def apply_theme(vintage: bool, restyle: bool = True):
+    """The whole look: the app's own dark one, or the vintage lab-scanner one."""
+    global THEME
+    THEME = "vintage" if vintage else "dark"
+    COLORS.clear()
+    COLORS.update(DARK_COLORS)
+    if vintage:
+        COLORS.update(VINTAGE_COLORS)
+    qapp = QApplication.instance()
+    if qapp:
+        f = QFont("Tahoma") if vintage else QFontDatabase.systemFont(QFontDatabase.GeneralFont)
+        if vintage:
+            f.setPixelSize(11)
+            f.setStyleStrategy(QFont.NoAntialias)  # the crisp, unsmoothed type of the time
+        qapp.setFont(f)
+    apply_accent(pref("accent"), restyle=restyle)
 
 # Type scale (px): one size per role; names and what is chosen are semibold, the rest regular.
 #   title 20 (light)  ·  card title 15  ·  body 13  ·  small 12  ·  caption 10 (spaced capitals)
@@ -7825,6 +8622,9 @@ QLabel#faderTitle { color: @text; font-size: 12px; font-weight: 600; }
 QLabel#rowLabel { color: @soft; font-size: 12px; font-weight: 500; }
 QLabel#key { font-size: 12px; color: @accent; }
 QLabel#faderValue { font-size: 11px; color: @ghost; }
+QLabel#rollProgress { color: @text; font-size: 11px; }
+QLabel#lookName { color: @muted; font-size: 12px; }
+QLineEdit#numberEdit { background: transparent; color: @text; border: none; border-radius: 0px; padding: 0px; margin: 0px; selection-background-color: @accent; selection-color: @on_accent; }
 QLabel#faderValue[edited="true"] { color: @text; font-weight: 600; }
 QFrame#card { background: @panel; border: none; border-radius: 8px; }
 QLabel#cardTitle { font-size: 16px; font-weight: 500; color: @text; border-bottom: 2px solid @accent; padding-bottom: 5px; }
@@ -7879,7 +8679,7 @@ QPushButton#export { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 
 QPushButton#export:hover { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @button_hover_top, stop:1 @button_hover); color: @text; border-color: @accent_hover; }
 QPushButton#export:disabled { background: @panel; color: @faint; }
 QPushButton#tab { background: transparent; border: 1px solid transparent; border-radius: 4px;
-                  color: @muted; padding: 6px 12px; font-size: 12px; letter-spacing: 0.3px; }
+                  color: @muted; padding: 6px 9px; font-size: 12px; letter-spacing: 0.3px; }
 QPushButton#tab:checked { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 @button_top, stop:1 @button); border: 1px solid @edge_lo; border-top-color: @edge_hi; color: @text; font-weight: 600; }
 QPushButton#tab:hover { color: @text; }
 QPushButton#tab:checked:hover { color: @accent2; }
@@ -7987,9 +8787,115 @@ QScrollBar:horizontal { background: transparent; height: 7px; margin: 0; }
 QScrollBar::handle:horizontal { background: @button; min-width: 30px; border-radius: 3px; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
-QStatusBar { background: transparent; color: @dim; font-size: 11px; padding-left: 14px; }
+QStatusBar { background: @panel; border-top: 1px solid @edge_lo; color: @dim; font-size: 11px; padding-left: 14px; }
 QStatusBar::item { border: none; }
+QPushButton#viewSwitch { background: transparent; border: none; border-radius: 4px; padding: 0px; }
+QPushButton#viewSwitch:hover { background: @raise; }
 QScrollArea { border: none; }
+"""
+
+
+# The vintage theme: drawn over the template (later rules win). Raised: white top-left, dark grey
+# bottom-right; sunken: the other way round. Section headers wear the navy title-bar gradient.
+VINTAGE_STYLE = """
+QWidget { font-family: "Tahoma", "Verdana", "MS Sans Serif"; font-size: 11px; }
+QMainWindow, QDialog { background: #0b6670; }
+QDialog, QMessageBox { background: #c6c6c6; }
+QToolTip { background: #ffffe1; color: #000000; border: 1px solid #000000; padding: 2px 4px; font-size: 11px; }
+QFrame#panel, QFrame#rollCard, QFrame#card, QFrame#syncPop, QFrame#toolPlate, QFrame#tabPlate {
+    background: #c6c6c6; border-style: solid; border-width: 2px;
+    border-color: #ffffff #3e4a4e #3e4a4e #ffffff; }
+QFrame#tabPlate { background: #0e8f8c; border-color: #13a5a1 #064a50 #064a50 #13a5a1; }
+QLabel#header, QLabel#pageTitle {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #17a3a0, stop:1 #0c827f);
+    color: #ffffff; font-weight: bold; padding: 2px 6px; font-size: 11px; border: 1px solid #075c62; }
+QLabel#pageTitle { font-size: 12px; padding: 3px 8px; }
+QLabel#title { color: #ffffff; font-size: 11px; }
+QLabel#title[over="true"] { background: #064a50; color: #ffffff; }
+QLabel#rowLabel, QLabel#faderTitle, QLabel#rollTitle { color: #000000; font-weight: normal; font-size: 11px; }
+QLabel#rollTitle, QLabel#faderTitle { font-weight: bold; }
+QLabel#rollSub, QLabel#hint, QLabel#cardText { color: #3a3a3a; font-size: 11px; }
+QLabel#welcome { color: #ffffff; }
+QLabel#faderValue { color: #000000; font-size: 11px; background: #ffffff; border-style: solid; border-width: 1px;
+                    border-color: #7a8488 #ffffff #ffffff #7a8488; padding: 0px 3px; }
+QLabel#faderValue[edited="true"] { color: #000000; background: #f2ec8c; font-weight: bold; }
+QPushButton, QPushButton#bar, QPushButton#tool, QPushButton#tile, QPushButton#toggle, QPushButton#tab,
+QPushButton#export, QPushButton#barGo, QPushButton#syncMain, QPushButton#syncMore, QPushButton#primary,
+QFrame#panel QPushButton, QFrame#panel QPushButton#tile, QFrame#panel QPushButton#toggle, QFrame#panel QPushButton#primary {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #f4f4f4, stop:0.5 #dcdcdc, stop:1 #bdbdbd);
+    color: #000000; border: 1px solid #5a6468; border-radius: 2px; font-size: 11px; font-weight: normal; }
+QPushButton:hover, QPushButton#bar:hover, QPushButton#tool:hover, QPushButton#tile:hover, QPushButton#toggle:hover,
+QPushButton#tab:hover, QPushButton#export:hover, QPushButton#syncMain:hover, QPushButton#syncMore:hover,
+QFrame#panel QPushButton:hover, QFrame#panel QPushButton#tile:hover, QFrame#panel QPushButton#toggle:hover {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffffff, stop:0.5 #e8e8e8, stop:1 #c8c8c8);
+    color: #000000; border-color: #0e8f8c; }
+QPushButton:pressed, QPushButton:checked, QPushButton[on="true"],
+QPushButton#bar:pressed, QPushButton#bar:checked, QPushButton#bar[on="true"],
+QPushButton#tool:pressed, QPushButton#tool:checked, QPushButton#tool[on="true"],
+QPushButton#tile:pressed, QPushButton#tile[on="true"], QPushButton#toggle:pressed, QPushButton#toggle:checked,
+QPushButton#toggle[on="true"],
+QFrame#panel QPushButton:pressed, QFrame#panel QPushButton[on="true"], QFrame#panel QPushButton#tile[on="true"],
+QFrame#panel QPushButton#toggle:checked, QFrame#panel QPushButton#toggle[on="true"] {
+    background: #f2ec8c; color: #000000; border: 1px solid #0b6670; font-weight: normal; }
+QPushButton:disabled, QFrame#panel QPushButton:disabled { color: #8a8a8a; background: #d0d0d0; border-color: #9aa2a6; }
+QPushButton#primary, QFrame#panel QPushButton#primary, QPushButton#export, QPushButton#barGo,
+QPushButton#toggle[go="true"], QPushButton#tool[go="true"] {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #17a3a0, stop:1 #0b6f74);
+    color: #ffffff; font-weight: bold; border: 1px solid #064a50; }
+QPushButton#export:hover, QPushButton#primary:hover, QPushButton#barGo:hover {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1fb6b2, stop:1 #0e8f8c); color: #ffffff; }
+QPushButton#export:disabled { background: #7aa9ab; color: #d8e6e6; }
+QPushButton#tab { background: transparent; color: #ffffff; border: 1px solid transparent; padding: 3px 8px; }
+QPushButton#tab:hover { background: #13a5a1; color: #ffffff; border-color: #064a50; }
+QPushButton#tab:checked, QPushButton#tab:checked:hover {
+    background: #c6c6c6; color: #000000; font-weight: bold; border: 1px solid #064a50; }
+QPushButton#fold, QFrame#panel QPushButton#fold, QPushButton#rollEdit {
+    background: transparent; border: none; color: #000000; font-weight: bold; }
+QPushButton#viewSwitch { background: transparent; border: 1px solid transparent; }
+QPushButton#viewSwitch:hover { background: #13a5a1; border-color: #064a50; }
+QPushButton#viewSwitch[on="true"] { background: #f2ec8c; border: 1px solid #064a50; }
+QFrame#toolDiv { background: #7a8488; }
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QDateEdit {
+    background: #ffffff; color: #000000; border-style: solid; border-width: 2px;
+    border-color: #7a8488 #ffffff #ffffff #7a8488; padding: 2px 4px; font-size: 11px;
+    selection-background-color: #0e8f8c; selection-color: #ffffff; }
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QDateEdit:focus {
+    background: #ffffff; border-color: #0e8f8c #0e8f8c #0e8f8c #0e8f8c; }
+QLineEdit#numberEdit { background: #f2ec8c; border: none; color: #000000; }
+QLineEdit[saved="true"], QDateEdit[saved="true"], QComboBox[saved="true"] { background: #f2ec8c; color: #000000; }
+QComboBox::drop-down { width: 16px; background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #f4f4f4, stop:1 #bdbdbd);
+                       border-left: 1px solid #5a6468; }
+QComboBox QAbstractItemView, QListView#completer, QListWidget#placeList {
+    background: #ffffff; color: #000000; border: 1px solid #064a50; selection-background-color: #f2ec8c;
+    selection-color: #000000; }
+QListView#completer::item:selected, QListView#completer::item:hover { background: #f2ec8c; color: #000000; }
+QMenu { background: #c6c6c6; color: #000000; border-style: solid; border-width: 2px;
+        border-color: #ffffff #3e4a4e #3e4a4e #ffffff; padding: 2px; }
+QMenu::item { padding: 3px 18px; }
+QMenu::item:selected { background: #f2ec8c; color: #000000; }
+QMenu::separator { height: 2px; background: #7a8488; border-bottom: 1px solid #ffffff; margin: 3px 2px; }
+QListWidget#grid, QListView#gallery { background: #064a50; border-style: solid; border-width: 2px;
+                                      border-color: #043c41 #13a5a1 #13a5a1 #043c41; }
+QListWidget#groups { background: #ffffff; }
+QStatusBar { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #0e8f8c, stop:1 #0a6d72); color: #ffffff;
+             border-top: 1px solid #064a50; font-size: 11px; }
+QStatusBar QLabel, QLabel#rollProgress { color: #ffffff; }
+QScrollBar:vertical { background: #d8d8d8; width: 16px; }
+QScrollBar:horizontal { background: #d8d8d8; height: 16px; }
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
+    background: #c6c6c6; border-style: solid; border-width: 2px; border-color: #ffffff #3e4a4e #3e4a4e #ffffff; }
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background: #d4d4d4; }
+QSlider::groove:horizontal { height: 4px; background: #ffffff; border-style: solid; border-width: 1px;
+                             border-color: #7a8488 #ffffff #ffffff #7a8488; }
+QSlider::sub-page:horizontal { background: #ffffff; }
+QSlider::handle:horizontal, QSlider::handle:horizontal:hover, QSlider::handle:horizontal:pressed {
+    background: #c6c6c6; width: 9px; margin: -8px 0; border-style: solid; border-width: 2px;
+    border-color: #ffffff #3e4a4e #3e4a4e #ffffff; }
+QCheckBox { color: #000000; font-size: 11px; }
+QCheckBox::indicator { width: 13px; height: 13px; background: #ffffff; border-style: solid; border-width: 2px;
+                       border-color: #7a8488 #ffffff #ffffff #7a8488; }
+QCheckBox::indicator:checked, QCheckBox::indicator:checked:hover { image: url("@dots/check-mark.svg"); }
+QCalendarWidget QWidget, QCalendarWidget QAbstractItemView { background: #ffffff; color: #000000; }
 """
 
 
@@ -8003,12 +8909,22 @@ def _accent_dots() -> str:
         if not f.exists():
             f.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
                          f'<circle cx="6" cy="6" r="2.5" fill="{colour}"/></svg>')
+    mark = folder / "check-mark.svg"                  # the vintage theme's tick
+    if not mark.exists():
+        mark.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9" viewBox="0 0 9 9">'
+                        '<path d="M1 4 L3 6 L8 1" fill="none" stroke="#000" stroke-width="1.6"/></svg>')
     return folder.as_posix()
 
 
 def make_style() -> str:
     """One typeface everywhere: the system's (San Francisco on a Mac), numbers included."""
-    style = STYLE_TEMPLATE.replace("@icons", (Path(__file__).parent / "icons").as_posix())
+    style = STYLE_TEMPLATE
+    if THEME == "vintage":                            # square corners, no tracking: then the vintage rules
+        import re
+        style = re.sub(r"border-(?:top-|bottom-)?(?:left-|right-)?radius: \d+px", "border-radius: 0px", style)
+        style = re.sub(r"letter-spacing: [^;]+;", "", style)
+        style += VINTAGE_STYLE
+    style = style.replace("@icons", (Path(__file__).parent / "icons").as_posix())
     style = style.replace("@dots", _accent_dots())
     for name in sorted(COLORS, key=len, reverse=True):     # accent_hover before accent
         style = style.replace("@" + name, COLORS[name])
@@ -8148,8 +9064,9 @@ def self_test(path: str) -> int:
         check("compressed TIFF scans", tiff_codecs)
 
         def roll():
-            floors, ceils, slope, outliers, axis = engine.analyze_roll([(src, st), (src, st)])
-            assert len(floors) == 3 and len(slope) == 3
+            per_frame, outliers, axis = engine.analyze_roll([(src, st), (src, st)])
+            floors, ceils, slope, _trust = per_frame[0]
+            assert len(per_frame) == 2 and len(floors) == 3 and len(slope) == 3
             return f"baseline found, {sum(outliers)} outlier(s)"
         check("roll analysis", roll)
 
@@ -8206,7 +9123,7 @@ def main():
     from PySide6.QtGui import QFontDatabase
     ui = QFontDatabase.systemFont(QFontDatabase.GeneralFont)
     app.setFont(ui)
-    apply_accent(pref("accent"), restyle=False)
+    apply_theme(pref("vintage"), restyle=False)      # the accent comes with it
     app.setStyleSheet(make_style())
     win = MainWindow()
     win.show()

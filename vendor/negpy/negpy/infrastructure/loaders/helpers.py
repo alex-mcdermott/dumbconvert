@@ -788,6 +788,42 @@ def is_xtrans(raw: Any) -> bool:
         return False
 
 
+_XYZ_RGB = np.array([[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750],
+                     [0.0193339, 0.1191920, 0.9503041]])
+
+
+def libraw_rgb_cam(raw: Any) -> np.ndarray:
+    """LibRaw's camera-to-sRGB matrix (rgb_cam, which rawpy does not expose), derived from the
+    camera's XYZ matrix as LibRaw's cam_xyz_coeff does: rows normalised, then inverted. Identity,
+    LibRaw's own default, for a file with no matrix."""
+    try:
+        cam_xyz = np.asarray(raw.rgb_xyz_matrix, dtype=np.float64)[:3, :3]
+    except (AttributeError, ValueError, IndexError):
+        cam_xyz = None
+    if cam_xyz is None or not np.all(np.isfinite(cam_xyz)) or not np.any(cam_xyz):
+        return np.eye(3, dtype=np.float32)
+    cam_rgb = cam_xyz @ _XYZ_RGB
+    cam_rgb /= cam_rgb.sum(axis=1, keepdims=True)
+    return np.ascontiguousarray((cam_rgb @ np.linalg.inv(cam_rgb.T @ cam_rgb)).T, dtype=np.float32)
+
+
+def xtrans_pattern(raw: Any) -> np.ndarray:
+    """The 6x6 colour of each X-Trans site in the decoded frame (0 red, 1 green, 2 blue)."""
+    pat = np.asarray(raw.raw_colors_visible[:6, :6], dtype=np.uint8)
+    return np.ascontiguousarray(np.where(pat == 3, 1, pat).astype(np.uint8))
+
+
+def native_markesteijn_passes(raw: Any, algo: Any, highlight_mode: int) -> Optional[int]:
+    """1 or 3 when LibRaw would run Markesteijn on this mosaic and negpy_core can run it instead
+    (on every core, from LibRaw's linear decode); None to leave the demosaic to LibRaw. LibRaw
+    rebuilds blown highlights after its demosaic, so any highlight mode stays with LibRaw."""
+    if isinstance(raw, NonStandardFileWrapper) or not is_xtrans(raw) or highlight_mode != 0:
+        return None
+    if algo == rawpy.DemosaicAlgorithm.PPG:
+        return 1
+    return 3 if algo.value > rawpy.DemosaicAlgorithm.PPG.value else None
+
+
 def camera_xyz_matrix(raw: Any) -> Optional[Sequence]:
     """The decoder's XYZ->camera matrix as plain nested lists, or None if it carries none.
 

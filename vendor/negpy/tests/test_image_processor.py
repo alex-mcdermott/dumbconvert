@@ -140,43 +140,98 @@ def test_use_half_size_decode_rules(monkeypatch) -> None:
     assert not ip._use_half_size_decode(wrapper)
 
 
-def test_a_fast_xtrans_decode_interpolates_linearly(monkeypatch) -> None:
-    """Markesteijn runs on one core: a shrunk render takes the linear demosaic, a full one keeps it."""
-    from unittest.mock import patch
+class _XTransRaw:
+    """A spy X-Trans decoder: records what postprocess was asked for."""
 
-    import rawpy
+    raw_type = None
+    raw_pattern = np.zeros((6, 6), dtype=np.uint8)
+    raw_colors_visible = np.array([[1, 1, 0, 1, 1, 2], [1, 1, 2, 1, 1, 0], [2, 0, 1, 0, 2, 1],
+                                   [1, 1, 2, 1, 1, 0], [1, 1, 0, 1, 1, 2], [0, 2, 1, 2, 0, 1]], dtype=np.uint8)
+    rgb_xyz_matrix = np.zeros((4, 3))
+    camera_whitebalance = (1.0, 1.0, 1.0, 1.0)
+    white_level = 16383
+    camera_white_level_per_channel = None
+    black_level_per_channel = [0, 0, 0, 0]
+
+    def __init__(self) -> None:
+        import rawpy
+
+        self.raw_type = rawpy.RawType.Flat
+        self.seen: dict = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        return None
+
+    def postprocess(self, **kwargs):
+        self.seen.update(kwargs)
+        return np.zeros((6, 6, 3), dtype=np.uint16)
+
+
+def _decode_xtrans(fast: bool, highlight_mode: int = 0, demosaic: str = "auto"):
+    from unittest.mock import patch
 
     import negpy.services.rendering.image_processor as ip
 
-    class _Raw:
-        raw_type = rawpy.RawType.Flat
-        raw_pattern = np.zeros((6, 6), dtype=np.uint8)
-        camera_whitebalance = (1.0, 1.0, 1.0, 1.0)
-        rgb_xyz_matrix = None
-        white_level = 16383
-        camera_white_level_per_channel = None
-        black_level_per_channel = [0, 0, 0, 0]
+    raw, native = _XTransRaw(), []
 
-        def __init__(self) -> None:
-            self.seen: dict = {}
+    def markesteijn(decoded, pattern, rgb_cam, passes):
+        native.append((pattern.copy(), rgb_cam.copy(), passes))
+        return decoded
 
-        def __enter__(self):
-            return self
+    with patch.object(ip, "loader_factory") as lf, patch.object(ip.negpy_core, "xtrans_markesteijn", markesteijn):
+        lf.get_loader.return_value = (raw, {})
+        ImageProcessor()._decode_sensor_rgb("/x.raf", linear_raw=True, fast=fast, highlight_mode=highlight_mode, demosaic=demosaic)
+    return raw.seen, native
 
-        def __exit__(self, *_args) -> None:
-            return None
 
-        def postprocess(self, **kwargs):
-            self.seen.update(kwargs)
-            return np.zeros((6, 6, 3), dtype=np.uint16)
+def test_a_fast_xtrans_decode_interpolates_linearly() -> None:
+    """A shrunk render takes LibRaw's linear demosaic and nothing more."""
+    import rawpy
 
-    for fast, algorithm in ((True, rawpy.DemosaicAlgorithm.LINEAR), (False, rawpy.DemosaicAlgorithm.AHD)):
-        raw = _Raw()
-        with patch.object(ip, "loader_factory") as lf:
-            lf.get_loader.return_value = (raw, {})
-            ImageProcessor()._decode_sensor_rgb("/x.raf", linear_raw=True, fast=fast)
-        assert raw.seen["demosaic_algorithm"] == algorithm
-        assert "half_size" not in raw.seen
+    seen, native = _decode_xtrans(fast=True)
+    assert seen["demosaic_algorithm"] == rawpy.DemosaicAlgorithm.LINEAR
+    assert "half_size" not in seen
+    assert native == []
+
+
+def test_a_full_xtrans_decode_runs_markesteijn_on_every_core() -> None:
+    """LibRaw decodes linearly, so every site keeps its own scaled value; negpy_core runs the
+    3-pass Markesteijn LibRaw would have run on one core."""
+    import rawpy
+
+    seen, native = _decode_xtrans(fast=False)
+    assert seen["demosaic_algorithm"] == rawpy.DemosaicAlgorithm.LINEAR
+    assert len(native) == 1
+    pattern, rgb_cam, passes = native[0]
+    assert passes == 3
+    assert np.array_equal(pattern, _XTransRaw.raw_colors_visible)
+    assert np.array_equal(rgb_cam, np.eye(3, dtype=np.float32))          # a file with no matrix: LibRaw's identity
+
+
+def test_a_highlight_mode_leaves_the_demosaic_to_libraw() -> None:
+    """LibRaw rebuilds blown highlights after its own demosaic, so that decode stays whole in LibRaw."""
+    import rawpy
+
+    seen, native = _decode_xtrans(fast=False, highlight_mode=3)
+    assert seen["demosaic_algorithm"] == rawpy.DemosaicAlgorithm.AHD
+    assert native == []
+
+
+def test_libraw_rgb_cam_inverts_the_normalised_camera_matrix() -> None:
+    from types import SimpleNamespace
+
+    from negpy.infrastructure.loaders.helpers import _XYZ_RGB, libraw_rgb_cam
+
+    cam_xyz = np.array([[1.3424, -0.6060, -0.1318], [-0.3720, 1.1525, 0.2410], [-0.0290, 0.1050, 0.7040], [0, 0, 0]])
+    m = libraw_rgb_cam(SimpleNamespace(rgb_xyz_matrix=cam_xyz))
+    cam_rgb = cam_xyz[:3] @ _XYZ_RGB
+    cam_rgb /= cam_rgb.sum(axis=1, keepdims=True)
+    assert np.allclose(m @ cam_rgb, np.eye(3), atol=1e-5)
+    assert np.allclose(m.sum(axis=1), 1.0, atol=1e-5)                    # white stays white
+    assert np.array_equal(libraw_rgb_cam(SimpleNamespace(rgb_xyz_matrix=np.zeros((4, 3)))), np.eye(3, dtype=np.float32))
 
 
 def _fake_decode_recorder(calls, record=None):

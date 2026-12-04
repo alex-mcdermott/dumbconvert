@@ -217,6 +217,36 @@ def _trim_film_edges(lum: np.ndarray, film_roi: ROI) -> ROI:
     return negpy_core.trim_film_edges(np.ascontiguousarray(lum, dtype=np.float32), tuple(int(v) for v in film_roi))
 
 
+def _trim_base_sliver(lum: np.ndarray, roi: ROI) -> ROI:
+    """Inset the picture box past a flat film-base sliver the edge walk left on a side: lines at
+    the frame's top level that end in a step down to the picture (negpy_core holds the test)."""
+    return negpy_core.trim_base_sliver(np.ascontiguousarray(lum, dtype=np.float32), tuple(int(v) for v in roi))
+
+
+def _snap_strip_to_gate(lum: np.ndarray, film_roi: ROI, roi: ROI) -> ROI:
+    """Inset the picture box to the camera gate's edge when a strip shows its sprocket holes on bare light:
+    the rebate between the holes and the picture is flat film base that ends in a step (negpy_core holds the test)."""
+    return negpy_core.snap_strip_to_gate(
+        np.ascontiguousarray(lum, dtype=np.float32), tuple(int(v) for v in film_roi), tuple(int(v) for v in roi)
+    )
+
+
+# A film box tilted at least this much (degrees) is cropped inside its tilted edges.
+SKEW_INSET_MIN_DEG = 0.1
+
+
+def _inset_for_skew(roi: ROI, angle_deg: float) -> ROI:
+    """The axis-aligned box inside a picture tilted by `angle_deg`, from the box through its edges' middles."""
+    if abs(angle_deg) < SKEW_INSET_MIN_DEG:
+        return roi
+    y1, y2, x1, x2 = roi
+    t = abs(np.tan(np.deg2rad(angle_deg)))
+    dy, dx = int(np.ceil(t * (x2 - x1) / 2)), int(np.ceil(t * (y2 - y1) / 2))
+    if y2 - y1 <= 4 * dy or x2 - x1 <= 4 * dx:
+        return roi
+    return y1 + dy, y2 - dy, x1 + dx, x2 - dx
+
+
 def _find_rebate_level(lum: np.ndarray, film_roi: ROI, bed: Optional[float] = None) -> Optional[Tuple[float, float]]:
     """
     Searches the four border strips inside the film box for a rebate plateau:
@@ -795,7 +825,8 @@ def get_autocrop_coords(
     """
     h, w = img.shape[:2]
     det, det_scale = _normalize_detection_input(img, detect_res)
-    film_roi = _detect_film_bounds(det)
+    detection = detect_film_bounds_with_confidence(det)
+    film_roi = detection.roi
     from_contours = film_roi is not None
     if film_roi is None:
         film_roi = _get_threshold_autocrop_coords(det, assist_luma)
@@ -806,6 +837,7 @@ def get_autocrop_coords(
     film_roi = _trim_opaque_border(lum, film_roi)
 
     row_occ = col_occ = None
+    gate_found = False
     if mode == AutocropMode.FILM:
         roi = film_roi
     elif from_contours:
@@ -814,13 +846,21 @@ def get_autocrop_coords(
         # The threshold fallback's box is too loose to refine inward, but the mask/base walk
         # reads the edges themselves and needs no well-found box.
         roi = _trim_film_edges(lum, film_roi)
+    if mode != AutocropMode.FILM:
+        roi = _trim_base_sliver(lum, roi)
+        before = roi
+        roi = _snap_strip_to_gate(lum, film_roi, roi)
+        moved = [a != b for a, b in zip(before, roi)]
+        gate_found = (moved[0] and moved[1]) or (moved[2] and moved[3])
+        if from_contours:
+            roi = _inset_for_skew(roi, detection.correction_angle)
 
     roi = scale_roi_inset(film_roi, roi, rebate_trim)
     roi = _scale_roi(roi, det_scale, h, w)
 
     ratio_str = target_ratio_str
     if ratio_str == AspectRatio.FREE:
-        ratio_str = _closest_standard_ratio(roi, (h, w), fallback="3:2").value
+        ratio_str = _closest_standard_ratio(roi, (h, w), fallback="3:2", edges_found=gate_found).value
 
     margin = (2 + offset_px) * scale_factor
     roi = apply_margin_to_roi(roi, h, w, margin)
@@ -1304,10 +1344,11 @@ def rotation_drag_angle(
     return float(np.clip(new_angle, -limit, limit))
 
 
-def _closest_standard_ratio(roi: ROI, img_shape: Tuple[int, int], fallback: str = "3:2") -> AspectRatio:
+def _closest_standard_ratio(roi: ROI, img_shape: Tuple[int, int], fallback: str = "3:2", edges_found: bool = False) -> AspectRatio:
     """
     Returns the standard AspectRatio closest to the ROI's aspect (log-space distance),
-    sanity-checked against the full image dimensions.
+    sanity-checked against the full image dimensions unless `edges_found` (the camera gate's
+    edges were found on two opposite sides, so the box is not a stretched reading).
     """
     h_img, w_img = img_shape
 
@@ -1348,7 +1389,7 @@ def _closest_standard_ratio(roi: ROI, img_shape: Tuple[int, int], fallback: str 
     # film format rounder than the sensor, and a correctly read 1:1 6x6 frame on a 3:2 camera
     # is forced back to 3:2.
     img_ratio = w_img / h_img
-    stretched = abs(math.log(max(detected, 1e-6))) > abs(math.log(max(img_ratio, 1e-6)))
+    stretched = not edges_found and abs(math.log(max(detected, 1e-6))) > abs(math.log(max(img_ratio, 1e-6)))
     if stretched and abs(math.log(max(img_ratio, 1e-6)) - math.log(max(best[1], 1e-6))) > 0.3:
         best = min(candidates, key=lambda c: abs(math.log(max(img_ratio, 1e-6)) - math.log(max(c[1], 1e-6))))
 

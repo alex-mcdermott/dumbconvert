@@ -91,3 +91,12 @@ detector and descriptor (sift.dispatch.cpp, sift.simd.hpp), its RANSAC
 similarity estimate and Levenberg-Marquardt refinement (ptsetreg.cpp,
 levmarq.cpp). OpenCV, Apache License 2.0. SIFT is by David G. Lowe; its patent
 expired in March 2020.
+
+The X-Trans demosaic in negpy_core/src/xtrans.rs ports Frank Markesteijn's algorithm as
+LibRaw 0.22 implements it (`xtrans_interpolate`, `cielab` and `border_interpolate`), from
+dcraw.c by Dave Coffin; LibRaw is Copyright 2019-2025 LibRaw LLC, licensed LGPL 2.1 or
+CDDL 1.0, and NegPy takes it under the LGPL 2.1, whose section 3 allows the GPL. Modified
+by NegPy: every tile reads the untouched mosaic and writes its own block, so tiles run in
+parallel; `libraw_rgb_cam` in negpy/infrastructure/loaders/helpers.py re-derives LibRaw's
+camera matrix the same way.
+https://github.com/LibRaw/LibRaw

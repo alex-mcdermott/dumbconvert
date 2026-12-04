@@ -16,6 +16,7 @@ to Settings, and map it in `to_config`.
 
 import sys
 import functools
+import os
 import threading
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -27,6 +28,7 @@ from negpy.features.process.models import scan_setup_values
 from negpy.services.assets.crosstalk import CrosstalkProfiles
 from negpy.infrastructure.loaders.constants import SUPPORTED_RAW_EXTENSIONS
 from negpy.services.rendering.image_processor import ImageProcessor
+
 
 IMAGE_EXTENSIONS = {".tif", ".tiff", ".jpg", ".jpeg", ".png"} | {
     e.lower() for e in SUPPORTED_RAW_EXTENSIONS
@@ -103,9 +105,11 @@ def print_character(film: str) -> tuple[tuple, tuple]:
 
 
 def _mixer(st: "Settings") -> tuple[tuple, tuple]:
-    """The colour mixer NegPy gets: the photo's own, on top of the Lab print look (colour film only)."""
+    """The colour mixer NegPy gets: the photo's own, on top of the Lab print look (colour film only).
+    With no film stock chosen there is no look to give: the conversion is left straight, so
+    choosing a film is what brings its character."""
     hue, sat = tuple(st.hsl_hue), tuple(st.hsl_saturation)
-    if st.paper != LAB_PRINT or st.mode != "color" or st.grayscale:
+    if st.paper != LAB_PRINT or st.mode != "color" or st.grayscale or not st.stock:
         return hue, sat
     ph, ps = print_character(st.film)
     return (tuple(float(np.clip(u + p, -1.0, 1.0)) for u, p in zip(hue, ph)),     # turns add up
@@ -191,6 +195,7 @@ class Settings:
     auto_key: str = ""
     # Set automatically, not in the panel
     film: str = "Generic C41"    # crosstalk profile (dye unmix matrix); set from the roll's film stock
+    stock: str = ""              # the film stock chosen for the roll ("" = none): Lab print follows it
     paper: str = "lab"           # print look: "lab" = Lab print (PRINT_CHARACTER), "neutral" = none, else a NegPy paper
     # The roll's one white balance (R, G, B multipliers) its camera RAWs decode on: a camera in auto
     # white balance balances each frame differently, and the same film base would read differently
@@ -270,7 +275,7 @@ def to_config(st: Settings, uncropped: bool = False, path: Path | None = None,
         "analysis_buffer": st.border,
         "analysis_rect": st.analysis_rect,
         # The film is read once, on the scan as loaded: crop, turn and straighten only frame it.
-        # Re-measure Inside Crop (analysis_rect) is the one way to meter the framed picture.
+        # A frame saved with an analysis_rect (an earlier version's Re-measure Inside Crop) meters in it.
         "meter_as_loaded": True,
         # The black and white points skip the most extreme 0.05 % of the picture (on top of NegPy's
         # own 0.01 %): a few dust specks then cannot set them, so healing them leaves the rest alone
@@ -717,10 +722,18 @@ def thumbnail(path: Path, st: Settings, long_edge: int) -> np.ndarray:
     return arr
 
 
-def preview_full(path: Path, st: Settings) -> np.ndarray:
+def preview_full(path: Path, st: Settings, background: bool = False) -> np.ndarray:
     """The picture at full resolution (a full raw decode, no half-size shortcut): for zooming in.
-    Keeps the decode in this thread's memory for the next zoomed render; release_cache() frees it."""
-    return _display_render(path, to_config(st, path=path), 1_000_000, False, True)
+    Keeps the decode in this thread's memory for the next zoomed render; release_cache() frees it.
+    `background`: rendered ahead of a zoom, on a quarter of the cores, so the preview keeps the rest."""
+    import negpy_core
+    if background:
+        negpy_core.set_background_thread(True)
+    try:
+        return _display_render(path, to_config(st, path=path), 1_000_000, False, True)
+    finally:
+        if background:
+            negpy_core.set_background_thread(False)
 
 
 _exposures: dict = {}
@@ -1296,10 +1309,20 @@ def frame_bounds(path: Path, st: Settings) -> tuple[tuple, tuple, tuple | None]:
     return tuple(b.floors), tuple(b.ceils), metrics.get("neutral_axis_refs")
 
 
+# Bumped when Auto crop's detection finds other frames: a frame keeps the rect it was given only
+# while its key carries this, so frames saved before look again once.
+AUTO_CROP_VERSION = "v2|"
+
+
 def auto_crop_key(st: Settings) -> str:
     """NegPy's key for everything Auto crop's detection depends on (turn, flip, straightening...)."""
     from negpy.features.geometry.logic import autocrop_detection_key
-    return autocrop_detection_key(to_config(st).geometry)
+    return AUTO_CROP_VERSION + autocrop_detection_key(to_config(st).geometry)
+
+
+def auto_crop_current(st: Settings) -> bool:
+    """The frame's stored Auto crop was found by this version's detection."""
+    return st.auto_key.startswith(AUTO_CROP_VERSION)
 
 
 def find_auto_crop(path: Path, st: Settings, long_edge: int = 1600) -> tuple[tuple, str] | None:
@@ -1318,7 +1341,7 @@ def find_auto_crop(path: Path, st: Settings, long_edge: int = 1600) -> tuple[tup
     found = metrics.get("autocrop_resolved")
     if found is None or found.rect is None:
         return None
-    return tuple(float(v) for v in found.rect), found.key
+    return tuple(float(v) for v in found.rect), AUTO_CROP_VERSION + found.key
 
 
 def uv_grid(path: Path, st: Settings, long_edge: int = 900) -> np.ndarray:
@@ -1328,11 +1351,20 @@ def uv_grid(path: Path, st: Settings, long_edge: int = 900) -> np.ndarray:
     ip = _processor()
     src, _, _ = ip._load_source_f32(str(path), cfg, fast_decode=True)
     ip.release_source_cache()
+    _aspects[path] = src.shape[1] / max(src.shape[0], 1)    # the raw scan's shape, for the brush size
     step = max(1, int(np.ceil(max(src.shape[:2]) / long_edge)))
     src = np.ascontiguousarray(src[::step, ::step])
     _, metrics = ip.run_pipeline(src, cfg, source_hash(path) + "|uv", max(src.shape[:2]),
                                  prefer_gpu=False, readback_metrics=True, wants_uv_grid=True)
     return metrics["uv_grid"]
+
+
+_aspects: dict = {}
+
+
+def source_aspect(path: Path) -> float | None:
+    """Width / height of the raw scan as NegPy decodes it, known once uv_grid has mapped it."""
+    return _aspects.get(path)
 
 
 def raw_from_view(grid: np.ndarray, x: float, y: float) -> tuple[float, float]:
@@ -1369,28 +1401,61 @@ def roll_white_balance(paths: list[Path], progress=None) -> tuple | None:
     return (round(float(m[0]), 4), 1.0, round(float(m[2]), 4))
 
 
-def analyze_roll(frames: list[tuple[Path, Settings]], progress=None) -> tuple[tuple, tuple, tuple, list[bool], tuple | None]:
-    """One colour baseline for a whole roll: measure every frame, then pool (NegPy's pool_dye_slopes).
+_roll_pool = None
+_roll_pool_lock = threading.Lock()
 
-    Returns (floors, ceils, dye slope, outliers, grey axis). Outliers (a sunset, a red wall, a
-    frame scanned differently) are left out of the baseline and keep their own measurement.
+
+def _roll_executor():
+    """The threads a roll's frames are measured on, a few at a time: each frame's decode and
+    measurement mostly run outside Python's lock. Kept between rolls, with their renderers."""
+    global _roll_pool
+    with _roll_pool_lock:
+        if _roll_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            workers = max(2, min(4, (os.cpu_count() or 4) // 2))
+            _roll_pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="roll-meter")
+        return _roll_pool
+
+
+def analyze_roll(frames: list[tuple[Path, Settings]], progress=None) -> tuple[list[tuple], list[bool], tuple | None]:
+    """The roll's colour baseline: measure every frame, then pool (NegPy's trusted_roll_bounds).
+
+    Returns (per frame (floors, ceils, dye slope, trust), outliers, grey axis). The roll is a safety
+    net: a frame keeps its own colour when it is sure of its greys, and takes the roll's colour, read
+    near its own exposure, where it has none to go by (trust 0..1). Outliers keep their own.
     `progress(done, total)` is called as it goes, with the frames measured so far.
     """
-    from negpy.features.exposure.normalization import pool_dye_slopes, pool_neutral_axis
+    from negpy.features.exposure.normalization import pool_neutral_axis, trusted_roll_bounds
     from negpy.features.process.models import neutral_axis_tuple
 
-    floors, ceils, axes = [], [], []
-    for i, (path, st) in enumerate(frames):
+    from concurrent.futures import FIRST_COMPLETED, wait
+
+    jobs = [_roll_executor().submit(frame_bounds, path, st) for path, st in frames]
+    try:
+        done = 0
+        pending = set(jobs)
         if progress:
-            progress(i, len(frames))
-        f, c, a = frame_bounds(path, st)
-        floors.append(f)
-        ceils.append(c)
-        axes.append(a if st.mode == "color" else None)
-    pooled, slope, outliers = pool_dye_slopes(np.array(floors), np.array(ceils))
+            progress(0, len(frames))
+        while pending:
+            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            done += len(finished)
+            if progress:
+                progress(done, len(frames))       # may raise to cancel: the frames not started are dropped
+        measured = [j.result() for j in jobs]     # in the roll's order, whichever finished first
+    except BaseException:
+        for j in jobs:
+            j.cancel()
+        raise
+    floors = [m[0] for m in measured]
+    ceils = [m[1] for m in measured]
+    axes = [m[2] if st.mode == "color" else None for m, (_path, st) in zip(measured, frames)]
+    # a frame sure of its own greys keeps its own colour: the roll stands in where they are unsure
+    confidence = [a[3] if a else None for a in axes]
+    trusted, outliers = trusted_roll_bounds(np.array(floors), np.array(ceils), confidence)
     axis = pool_neutral_axis(axes, outliers)
-    return (tuple(pooled.floors), tuple(pooled.ceils), slope, [bool(o) for o in outliers],
-            neutral_axis_tuple(axis) if axis is not None else None)
+    # each frame's bounds are already read at its own exposure: no dye slope on top
+    per_frame = [(tuple(b.floors), tuple(b.ceils), (1.0, 1.0, 1.0), trust) for b, trust in trusted]
+    return (per_frame, [bool(o) for o in outliers], neutral_axis_tuple(axis) if axis is not None else None)
 
 
 # For a roll whose film is not in the list (colour: Generic C41 and the average Lab print).
@@ -1475,10 +1540,11 @@ def settings_for_stock(st: Settings, stock: dict | None) -> None:
     uses its own dye-unmix matrix when NegPy has one. Look choices stay yours.
     """
     if stock is None:                       # film not set (or cleared): the generic colour conversion
-        st.grayscale, st.film = False, CrosstalkProfiles.DEFAULT_NAME
+        st.grayscale, st.film, st.stock = False, CrosstalkProfiles.DEFAULT_NAME, ""
         return
     bw = stock.get("colorType") == "B&W Negative"
     st.grayscale = bw
+    st.stock = stock.get("displayName", "")
     if not bw:
         st.film = crosstalk_for_stock(stock)
 

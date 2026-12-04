@@ -1101,6 +1101,494 @@ pub fn trim_film_edges(
     out
 }
 
+// A film-base sliver the edge walk left inside the picture box: lines that are flat, sit at
+// the base level (the top of the frame's range, which no picture tone passes) and end in a
+// step down to the picture. A shadow touching the edge fades instead of stepping, and a run
+// that reaches the cap is picture, not border.
+const BASE_TRIM_CAP: f64 = 0.04;
+const BASE_FLAT_SPREAD: f32 = 0.02;
+const BASE_LEVEL_SLACK: f32 = 0.01;
+const BASE_MIN_RUN: usize = 3;
+const BASE_STEP: f32 = 0.025;
+
+/// One side's line `i` steps inward from the box edge: the middle 80% of it, corners left out.
+fn base_line(
+    lum: &[f32],
+    w: usize,
+    b: (usize, usize, usize, usize),
+    side: usize,
+    i: usize,
+) -> Vec<f32> {
+    let (y1, y2, x1, x2) = b;
+    let (bh, bw) = (y2 - y1, x2 - x1);
+    match side {
+        0 | 1 => {
+            let y = if side == 0 { y1 + i } else { y2 - 1 - i };
+            let (a, e) = (x1 + bw / 10, x2 - bw / 10);
+            lum[y * w + a..y * w + e].to_vec()
+        }
+        _ => {
+            let x = if side == 2 { x1 + i } else { x2 - 1 - i };
+            (y1 + bh / 10..y2 - bh / 10)
+                .map(|y| lum[y * w + x])
+                .collect()
+        }
+    }
+}
+
+/// The depth of a film-base sliver on one side, 0 for none.
+fn base_sliver_depth(
+    lum: &[f32],
+    w: usize,
+    b: (usize, usize, usize, usize),
+    side: usize,
+    top: f32,
+) -> usize {
+    let extent = if side < 2 { b.1 - b.0 } else { b.3 - b.2 };
+    let cap = (BASE_TRIM_CAP * extent as f64) as usize;
+    if cap < BASE_MIN_RUN + 2 {
+        return 0;
+    }
+    let stats = |i: usize| -> (f32, f32) {
+        let line = base_line(lum, w, b, side, i);
+        match np_percentiles(&line, &[25.0, 50.0, 75.0]) {
+            Some(q) => (q[1], q[2] - q[0]),
+            None => (f32::NAN, f32::NAN),
+        }
+    };
+    let mut i = 0;
+    while i < cap && stats(i).0 < EDGE_MASK_LEVEL {
+        i += 1; // the holder mask or bare light the walk stopped on
+    }
+    let start = i;
+    let mut levels = Vec::new();
+    while i < cap {
+        let (m, spread) = stats(i);
+        if !(spread < BASE_FLAT_SPREAD && m >= top - BASE_LEVEL_SLACK) {
+            break;
+        }
+        levels.push(m);
+        i += 1;
+    }
+    if i - start < BASE_MIN_RUN || i >= cap {
+        return 0;
+    }
+    let base = np_median(&mut levels);
+    // the step may blur over a couple of lines: read the picture just past them
+    let after = np_median(&mut [stats(i + 1).0, stats(i + 2).0, stats(i + 3).0]);
+    if after.is_nan() || after > base - BASE_STEP {
+        return 0;
+    }
+    i
+}
+
+/// `_trim_base_sliver(lum, roi)`: the picture box inset past a film-base sliver on each side, or
+/// the box itself when nothing qualifies or the inset would take half a side.
+pub fn trim_base_sliver(
+    lum: &[f32],
+    h: usize,
+    w: usize,
+    roi: (i64, i64, i64, i64),
+) -> (i64, i64, i64, i64) {
+    let (y1, y2, x1, x2) = roi;
+    let b = (
+        y1.max(0) as usize,
+        (y2.max(0) as usize).min(h),
+        x1.max(0) as usize,
+        (x2.max(0) as usize).min(w),
+    );
+    let (bh, bw) = (b.1.saturating_sub(b.0), b.3.saturating_sub(b.2));
+    if bh < 40 || bw < 40 {
+        return roi;
+    }
+    let iy = (BASE_TRIM_CAP * bh as f64) as usize + 4;
+    let ix = (BASE_TRIM_CAP * bw as f64) as usize + 4;
+    let inner = crop(lum, w, (b.0 + iy, b.1 - iy, b.2 + ix, b.3 - ix));
+    let Some(top) = np_percentiles(&inner, &[99.5]) else {
+        return roi;
+    };
+    let mut d = [0usize; 4];
+    d.par_iter_mut()
+        .enumerate()
+        .for_each(|(side, o)| *o = base_sliver_depth(lum, w, b, side, top[0]));
+    let out = (
+        y1 + d[0] as i64,
+        y2 - d[1] as i64,
+        x1 + d[2] as i64,
+        x2 - d[3] as i64,
+    );
+    if ((out.1 - out.0) as f64) < 0.5 * (y2 - y1) as f64
+        || ((out.3 - out.2) as f64) < 0.5 * (x2 - x1) as f64
+    {
+        return roi;
+    }
+    out
+}
+
+// The camera gate's edge on a strip that shows its sprocket holes. Each side is read as lines
+// parallel to it, tilted within GATE_TILT_DEG for a skewed strip. The gate leaves an edge that is
+// darker on the picture side in every column, so the signed median step across a line finds it
+// where texture, which steps both ways, cancels out. The film base read between the holes is the
+// rebate's level: the step taken is the last one with film base just before it, so an edge print,
+// a stripe or a frame gap in the rebate is crossed.
+const GATE_CAP: f64 = 0.22;
+// Along the film the band can hold a neighbouring frame and its gap (half frame: most of a frame).
+const GATE_CAP_ALONG: f64 = 0.45;
+// Least share of the box on each axis the gate may keep: a frame small in a wide scan keeps little.
+const GATE_MIN_KEEP: f64 = 0.25;
+const GATE_MIN_STEP: f32 = 0.004;
+const GATE_STEP_RATIO: f32 = 5.0;
+const GATE_BASE_TOL: f32 = 0.25;
+const GATE_TAIL_MIN: usize = 6;
+const GATE_TAIL_FRAC: f64 = 0.01;
+const GATE_TAIL_SHARE: f64 = 0.8;
+const GATE_FILM_MIN: usize = 10;
+const GATE_TILT_DEG: f64 = 2.5;
+const GATE_TILT_STEP: f64 = 0.5;
+const GATE_TILT_FINE: f64 = 0.05;
+// Sprocket holes: 3 to 20 even stretches per line brighter than halfway from the film to the bare
+// light (1.0), on film at least HOLE_GAP under it, the same over PERF_DEPTH of the side, inside its
+// outer PERF_ZONE.
+const HOLE_GAP: f32 = 0.08;
+const HOLE_FILM_FLAT: f32 = 0.1;
+const HOLE_MIN_WIDTH: f64 = 0.01;
+const HOLE_COUNT: (usize, usize) = (3, 20);
+const HOLE_EVEN: f64 = 0.35;
+const PERF_ZONE: f64 = 0.2;
+const PERF_DEPTH: f64 = 0.015;
+const PERF_SAME: f64 = 0.85;
+
+type Box4 = (usize, usize, usize, usize);
+
+/// Line `i` in from `side` of `b` over the middle 80% of the side, tilted by `slope` (px per px).
+fn gate_line(
+    lum: &[f32],
+    h: usize,
+    w: usize,
+    b: Box4,
+    side: usize,
+    i: usize,
+    slope: f64,
+) -> Vec<f32> {
+    let (y1, y2, x1, x2) = b;
+    let (lo, hi) = if side < 2 {
+        (x1 + (x2 - x1) / 10, x2 - (x2 - x1) / 10)
+    } else {
+        (y1 + (y2 - y1) / 10, y2 - (y2 - y1) / 10)
+    };
+    if hi <= lo {
+        return Vec::new();
+    }
+    let c = (lo + hi - 1) as f64 / 2.0;
+    let at = |n: i64, a: usize| -> i64 { n + ((a as f64 - c) * slope).round_ties_even() as i64 };
+    (lo..hi)
+        .map(|a| {
+            let (y, x) = match side {
+                0 => (at((y1 + i) as i64, a), a as i64),
+                1 => (
+                    (y2 as i64 - 1 - i as i64) - ((a as f64 - c) * slope).round_ties_even() as i64,
+                    a as i64,
+                ),
+                2 => (a as i64, at((x1 + i) as i64, a)),
+                _ => (
+                    a as i64,
+                    (x2 as i64 - 1 - i as i64) - ((a as f64 - c) * slope).round_ties_even() as i64,
+                ),
+            };
+            lum[y.clamp(0, h as i64 - 1) as usize * w + x.clamp(0, w as i64 - 1) as usize]
+        })
+        .collect()
+}
+
+/// The line's sprocket holes as a bright mask with the film level between them, or None.
+fn hole_mask(line: &[f32]) -> Option<(Vec<bool>, f32)> {
+    let low = np_percentiles(line, &[25.0])?[0];
+    if 1.0 - low < HOLE_GAP {
+        return None;
+    }
+    let thr = (low + 1.0) / 2.0;
+    let v: Vec<bool> = line.iter().map(|&x| x >= thr).collect();
+    let mut film: Vec<f32> = line.iter().copied().filter(|&x| x < thr).collect();
+    if film.is_empty() || film.len() == line.len() {
+        return None;
+    }
+    let level = np_median(&mut film);
+    if 1.0 - level < HOLE_GAP {
+        return None;
+    }
+    // bare light is a flat plateau near 1.0 and the film between holes is flat; a periodic
+    // texture in a picture rises and falls through both
+    let lit: Vec<f32> = line.iter().copied().filter(|&x| x >= thr).collect();
+    let (Some(l), Some(f)) = (
+        np_percentiles(&lit, &[50.0]),
+        np_percentiles(&film, &[25.0, 75.0]),
+    ) else {
+        return None;
+    };
+    if l[0] < (thr + 1.0) / 2.0 || f[1] - f[0] > HOLE_FILM_FLAT {
+        return None;
+    }
+    let n = line.len();
+    let (mut inner, mut big) = (0usize, Vec::new());
+    let mut i = 0;
+    while i < n {
+        if !v[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && v[i] {
+            i += 1;
+        }
+        if start > 0 && i < n {
+            // a hole cut by the line's end is partial
+            inner += 1;
+            if (i - start) as f64 >= HOLE_MIN_WIDTH * n as f64 {
+                big.push((i - start) as f64);
+            }
+        }
+    }
+    if big.len() < HOLE_COUNT.0
+        || big.len() > HOLE_COUNT.1
+        || (big.len() as f64) < 0.8 * inner as f64
+    {
+        return None;
+    }
+    let mean = big.iter().sum::<f64>() / big.len() as f64;
+    let sd = (big.iter().map(|w| (w - mean).powi(2)).sum::<f64>() / big.len() as f64).sqrt();
+    (sd <= HOLE_EVEN * mean).then_some((v, level))
+}
+
+/// The film base level read between the sprocket holes along this side of the film box, or None:
+/// the upper quartile over the hole row's lines, because an edge-print stripe there only darkens it.
+fn hole_base(lum: &[f32], h: usize, w: usize, b: Box4, side: usize) -> Option<f32> {
+    let extent = if side < 2 { b.1 - b.0 } else { b.3 - b.2 };
+    let need = 3usize.max((PERF_DEPTH * extent as f64) as usize);
+    let (mut first, mut levels, mut best): (Option<Vec<bool>>, Vec<f32>, Vec<f32>) =
+        (None, Vec::new(), Vec::new());
+    for i in 0..(PERF_ZONE * extent as f64) as usize {
+        let m = hole_mask(&gate_line(lum, h, w, b, side, i, 0.0));
+        let same = match (&m, &first) {
+            (Some((m, _)), Some(f)) => {
+                let both = m.iter().zip(f).filter(|(a, b)| **a && **b).count();
+                let any = m.iter().zip(f).filter(|(a, b)| **a || **b).count();
+                both as f64 >= PERF_SAME * any as f64
+            }
+            _ => false,
+        };
+        match m {
+            Some((_, level)) if same => levels.push(level),
+            Some((mask, level)) => {
+                first = Some(mask);
+                levels = vec![level];
+            }
+            None => {
+                first = None;
+                levels.clear();
+            }
+        }
+        if levels.len() > best.len() {
+            best.clone_from(&levels);
+        }
+    }
+    if best.len() < need {
+        return None;
+    }
+    np_percentiles(&best, &[75.0]).map(|q| q[0])
+}
+
+/// The film level of a line (holes and the dark around the film left out), NaN with too little film.
+fn film_level(line: &[f32], base: f32) -> f32 {
+    let mut f: Vec<f32> = line
+        .iter()
+        .copied()
+        .filter(|&v| v > EDGE_MASK_LEVEL && v < (base + 1.0) / 2.0)
+        .collect();
+    if f.len() < GATE_FILM_MIN {
+        return f32::NAN;
+    }
+    np_median(&mut f)
+}
+
+/// The signed median step across each of the first `cap` lines, and its largest value past `s`.
+fn step_profile(line: impl Fn(usize) -> Vec<f32>, cap: usize, s: usize) -> (Vec<f32>, f32) {
+    let lines: Vec<Vec<f32>> = (0..=cap).map(line).collect();
+    let mut prof = vec![0f32; cap];
+    for i in 1..cap {
+        let mut d: Vec<f32> = lines[i - 1]
+            .iter()
+            .zip(&lines[i + 1])
+            .map(|(x, y)| x - y)
+            .collect();
+        prof[i] = np_median(&mut d);
+    }
+    let peak = prof
+        .get(s + 1..)
+        .map_or(0.0, |p| p.iter().copied().fold(f32::MIN, f32::max));
+    (prof, peak)
+}
+
+/// How far the gate's edge lies inside one side of the box, 0 for no qualifying step. Beside the
+/// holes (`across`) the last qualifying step is the gate, past any edge print; along the film the
+/// first one is, before the picture's own edges.
+fn gate_depth(
+    lum: &[f32],
+    h: usize,
+    w: usize,
+    b: Box4,
+    side: usize,
+    base: f32,
+    across: bool,
+) -> usize {
+    let (extent, span) = if side < 2 {
+        (b.1 - b.0, b.3 - b.2)
+    } else {
+        (b.3 - b.2, b.1 - b.0)
+    };
+    let cap = ((if across { GATE_CAP } else { GATE_CAP_ALONG }) * extent as f64) as usize;
+    if cap < 12 {
+        return 0;
+    }
+    let mut s = 0;
+    while s < cap && np_median(&mut gate_line(lum, h, w, b, side, s, 0.0)) < EDGE_MASK_LEVEL {
+        s += 1; // a holder mask or the dark around the film
+    }
+    let best_of = |degs: Vec<f64>| -> (f64, Vec<f32>, f32) {
+        let tried: Vec<(f64, Vec<f32>, f32)> = degs
+            .par_iter()
+            .map(|&d| {
+                let slope = d.to_radians().tan();
+                let (prof, peak) =
+                    step_profile(|i| gate_line(lum, h, w, b, side, i, slope), cap, s);
+                (slope, prof, peak)
+            })
+            .collect();
+        let mut best = (0.0, Vec::new(), -1.0f32);
+        for t in tried {
+            if t.2 > best.2 {
+                best = t;
+            }
+        }
+        best
+    };
+    let n = (2.0 * GATE_TILT_DEG / GATE_TILT_STEP).round() as usize;
+    let coarse = best_of(
+        (0..=n)
+            .map(|j| -GATE_TILT_DEG + GATE_TILT_STEP * j as f64)
+            .collect(),
+    );
+    let centre = coarse.0.atan().to_degrees();
+    let m = (GATE_TILT_STEP / GATE_TILT_FINE).round() as usize;
+    let fine = best_of(
+        (0..=m)
+            .map(|j| centre - GATE_TILT_STEP / 2.0 + GATE_TILT_FINE * j as f64)
+            .collect(),
+    );
+    let (slope, prof) = if fine.2 > coarse.2 {
+        (fine.0, fine.1)
+    } else {
+        (coarse.0, coarse.1)
+    };
+
+    let mut mag: Vec<f32> = prof[1..].iter().map(|v| v.abs()).collect();
+    let thr = GATE_MIN_STEP.max(GATE_STEP_RATIO * np_median(&mut mag));
+    let based: Vec<bool> = (0..cap)
+        .map(|i| {
+            (film_level(&gate_line(lum, h, w, b, side, i, slope), base) - base).abs()
+                <= GATE_BASE_TOL * base
+        })
+        .collect();
+    let tail = GATE_TAIL_MIN.max((GATE_TAIL_FRAC * extent as f64) as usize);
+    let (mut best, mut i) = (0, s + 1);
+    while i < cap - 1 {
+        if prof[i] <= thr {
+            i += 1;
+            continue;
+        }
+        let mut k = i;
+        while k + 1 < cap - 1 && prof[k + 1] > prof[k] {
+            k += 1;
+        }
+        // the step blurs over a few lines; a smooth slope in the picture past it stays under its quarter
+        let (mut e, tail_thr) = (k, thr.max(0.25 * prof[k]));
+        while e + 1 < cap - 1 && prof[e + 1] > tail_thr {
+            e += 1;
+        }
+        // film base runs up to where the step starts
+        if i > s + tail {
+            let run = &based[i - 1 - tail..i - 1];
+            if run.iter().filter(|&&x| x).count() as f64 >= GATE_TAIL_SHARE * run.len() as f64 {
+                best = e + 1;
+                if !across {
+                    break;
+                }
+            }
+        }
+        i = e + 1;
+        while i < cap - 1 && prof[i] > thr {
+            i += 1; // the same step: a new one starts only after the profile falls back
+        }
+    }
+    if best > 0 {
+        best += (slope.abs() * span as f64 / 2.0).ceil() as usize; // inside the tilted edge along the whole side
+    }
+    best
+}
+
+/// `_snap_strip_to_gate(lum, film_roi, roi)`: the picture box inset to the camera gate's edge on each
+/// side, when sprocket holes show along a side of `film_roi`; else, or when the inset would take half
+/// a side, the box itself.
+pub fn snap_strip_to_gate(
+    lum: &[f32],
+    h: usize,
+    w: usize,
+    film_roi: (i64, i64, i64, i64),
+    roi: (i64, i64, i64, i64),
+) -> (i64, i64, i64, i64) {
+    let clamp = |r: (i64, i64, i64, i64)| {
+        (
+            (r.0.max(0) as usize).min(h),
+            (r.1.max(0) as usize).min(h),
+            (r.2.max(0) as usize).min(w),
+            (r.3.max(0) as usize).min(w),
+        )
+    };
+    let (fb, b) = (clamp(film_roi), clamp(roi));
+    if fb.1.saturating_sub(fb.0) < 40
+        || fb.3.saturating_sub(fb.2) < 40
+        || b.1.saturating_sub(b.0) < 40
+        || b.3.saturating_sub(b.2) < 40
+    {
+        return roi;
+    }
+    let found: Vec<Option<f32>> = (0..4usize)
+        .into_par_iter()
+        .map(|side| hole_base(lum, h, w, fb, side))
+        .collect();
+    // the film base is the brightest film: a side whose hole row carries a stripe reads darker
+    let Some(base) = found.iter().flatten().copied().reduce(f32::max) else {
+        return roi;
+    };
+    // the holes run along the top and bottom (sides 0, 1) or the left and right (2, 3)
+    let holes_top_bottom = found[0].is_some() || found[1].is_some();
+    let mut d = [0usize; 4];
+    d.par_iter_mut().enumerate().for_each(|(side, o)| {
+        *o = gate_depth(lum, h, w, b, side, base, (side < 2) == holes_top_bottom)
+    });
+    let out = (
+        roi.0 + d[0] as i64,
+        roi.1 - d[1] as i64,
+        roi.2 + d[2] as i64,
+        roi.3 - d[3] as i64,
+    );
+    if ((out.1 - out.0) as f64) < GATE_MIN_KEEP * (roi.1 - roi.0) as f64
+        || ((out.3 - out.2) as f64) < GATE_MIN_KEEP * (roi.3 - roi.2) as f64
+    {
+        return roi;
+    }
+    out
+}
+
 // Walk cap per side, as a fraction of that side. Real rebate plus bed slop stays well under
 // it, so reaching the cap means the profile never came back down and bright picture content
 // touches that edge. Those sides report NaN and pooling ignores them.
@@ -1460,7 +1948,11 @@ pub fn refine_film_roi_by_tiers(
         let n = profile.len() as i64;
         let guard = py_round(0.01 * n as f64).max(3);
         let t = snap_edge_to_gradient(profile, idx, is_start, Snap::default());
-        if (is_start && t < guard) || (!is_start && t > n - guard) { idx } else { t }
+        if (is_start && t < guard) || (!is_start && t > n - guard) {
+            idx
+        } else {
+            t
+        }
     };
     let hl = snap_inside(&col_profile, hl, true);
     let hr = snap_inside(&col_profile, hr, false);
@@ -1921,6 +2413,105 @@ pub fn diffusion_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture with soft texture, a base sliver of `sliver` lines on the left and top, bare light outside.
+    fn sliver_frame(sliver: usize) -> (Vec<f32>, usize, usize) {
+        let (h, w) = (300usize, 450usize);
+        let mut lum = vec![0.0f32; h * w];
+        for y in 20..280 {
+            for x in 30..420 {
+                let picture = 0.12 + 0.08 * (((x * 7 + y * 13) % 17) as f32 / 17.0);
+                let in_sliver = x < 30 + sliver || y < 20 + sliver;
+                lum[y * w + x] = if in_sliver { 0.25 } else { picture };
+            }
+        }
+        (lum, h, w)
+    }
+
+    #[test]
+    fn a_base_sliver_is_trimmed_to_the_picture() {
+        let (lum, h, w) = sliver_frame(8);
+        let out = trim_base_sliver(&lum, h, w, (20, 280, 30, 420));
+        assert_eq!(out, (28, 280, 38, 420));
+    }
+
+    #[test]
+    fn a_picture_with_no_sliver_keeps_its_box() {
+        let (lum, h, w) = sliver_frame(0);
+        assert_eq!(
+            trim_base_sliver(&lum, h, w, (20, 280, 30, 420)),
+            (20, 280, 30, 420)
+        );
+    }
+
+    #[test]
+    fn a_dark_edge_that_runs_past_the_cap_is_picture() {
+        let (lum, h, w) = sliver_frame(40);
+        assert_eq!(
+            trim_base_sliver(&lum, h, w, (20, 280, 30, 420)),
+            (20, 280, 30, 420)
+        );
+    }
+
+    /// A strip running off the top and bottom: dark outside its ends, film base around a textured
+    /// picture, with `holes` a row of sprocket holes on bare light along both long sides, and with
+    /// `stripe` a darker edge-print band in the top rebate.
+    fn strip_frame(holes: bool, stripe: bool) -> (Vec<f32>, usize, usize) {
+        let (h, w) = (300usize, 450usize);
+        let mut lum = vec![0.0f32; h * w];
+        for y in 0..h {
+            for x in 20..430 {
+                let picture = (40..260).contains(&y) && (60..390).contains(&x);
+                let hole = holes
+                    && ((4..16).contains(&y) || (284..296).contains(&y))
+                    && (x + 25) % 50 < 20;
+                lum[y * w + x] = if hole {
+                    1.0
+                } else if stripe && (20..28).contains(&y) {
+                    0.14
+                } else if picture {
+                    let mut s = ((x as u32).wrapping_mul(73_856_093))
+                        ^ ((y as u32).wrapping_mul(19_349_663));
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    0.08 + 0.08 * ((s % 1000) as f32 / 1000.0)
+                } else {
+                    0.2
+                };
+            }
+        }
+        (lum, h, w)
+    }
+
+    #[test]
+    fn a_strip_with_sprocket_holes_is_cropped_to_the_gate() {
+        for stripe in [false, true] {
+            let (lum, h, w) = strip_frame(true, stripe);
+            assert_gate(snap_strip_to_gate(
+                &lum,
+                h,
+                w,
+                (0, 300, 20, 430),
+                (0, 300, 20, 430),
+            ));
+        }
+    }
+
+    fn assert_gate(out: (i64, i64, i64, i64)) {
+        let gate = [40i64, 260, 60, 390];
+        // a hard edge straddles two lines: either is the gate
+        for (got, want) in [out.0, out.1, out.2, out.3].iter().zip(gate) {
+            assert!((got - want).abs() <= 1, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_strip_with_no_sprocket_holes_keeps_its_box() {
+        let (lum, h, w) = strip_frame(false, false);
+        let b = (0, 300, 20, 430);
+        assert_eq!(snap_strip_to_gate(&lum, h, w, b, b), b);
+    }
 
     #[test]
     fn unmix_log_anchored_passes_light_past_the_anchor_as_a_neutral() {

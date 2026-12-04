@@ -131,7 +131,7 @@ class Histogram(QWidget):
     """The picture's RGB histogram, the channels added where they overlap, with a clipping mark at each end
     (a click on one shows Clipping)."""
 
-    W, H = 150, 50
+    W, H = 150, 60
     ARROW_HIT = 16                    # the clickable width at each end
 
     clip_clicked = Signal()

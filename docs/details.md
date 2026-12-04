@@ -56,7 +56,7 @@ The defaults:
 | , / . | Straighten 0.1° (Shift: 1°) |
 | Backspace | Reset the frame |
 | Cmd + Backspace | Remove the selected frames from the list (right-click a frame or a roll does the same; files on disk are never touched) |
-| Crop (X) | A frame appears on the photo. Pull its corners, drag inside to move it, pick a film format under the photo (3:2, 4:3, 5:4, 6:7, 1:1, XPan; Turn swaps upright and landscape). Return applies, Esc cancels |
+| Crop (X) | A frame appears on the photo, held to the frame's own shape (Original). Pull its corners or edges, drag inside to move it, pick another format under the photo (Free, 3:2, 4:3, 5:4, 6:7, 1:1, XPan; Turn swaps upright and landscape), or rotate and flip the picture. The white border shows around the frame (O toggles it). Return applies, Esc cancels |
 | F1 | Keys tab |
 
 The six corrections sit under the left hand (Q W E above A S D), so it never has to move: hold one and
@@ -106,6 +106,13 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
 ## Editing tools
 
 - **Undo / Redo** (Cmd+Z / Cmd+Shift+Z), per frame. An edit becomes one step once you pause.
+- **Strip and Grid views**: the two icons at the right of the bottom bar. Grid shows the whole roll where the photo
+  was (the slider beside them sets the frame size); click or Cmd/Shift-click to select, and the panels edit the
+  selection as in the strip. Double-click a frame to open it; Crop, Heal and full view open it too.
+- **Scroll a slider**: hover a fader and swipe up or down with two fingers (or turn the mouse wheel), or hover a
+  Refine slider and swipe sideways. It follows the fingers, one step for each steady bit of movement.
+- **Type a number**: click the number under a fader or beside a Refine slider and type one; Return or clicking away
+  applies it, Esc keeps the old one. Double-click resets.
 - **Hold for Before**: shows the automatic conversion without your adjustments (same crop).
 - **Batch editing**: select several frames (Cmd/Shift-click) and any adjustment changes all of
   them. **Copy Settings / Paste to Selected** does the same between any frames. Crop, rotation
@@ -181,7 +188,6 @@ does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-
 | L / Mirror / R | Rotation (quarter turns) / Flip horizontal |
 | Crop: Edit / Auto | Manual crop rect / Auto Crop. Auto also levels a tilted scan (NegPy's frame-edge measure), unless you straightened it yourself |
 | Auto WB | DumbConvert's own: makes the least colourful pixels neutral by setting C/M/Y |
-| Refine ▸ Re-measure Inside Crop | Measures the film again inside the crop (`analysis_rect`), then Auto WB |
 | Settings (gear tab) ▸ Flat field | Flat field gain map from a photo of the bare light panel (NegPy's `compute_gain`), all images: fixes uneven light and vignetting |
 | Refine ▸ Light: Exposure, Highlights, Shadows, Whites, Blacks | Lightroom-like tone controls on the finished positive (`exposure_ev`, `tone_*`, Lab stage) |
 | Refine ▸ Color: Temp / Tint | White balance on the positive, like a raw converter's (`wb_temp` / `wb_tint`); the dropper sets them from a spot that should be grey |
@@ -197,6 +203,7 @@ does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-
 | (automatic) Film crosstalk | From the roll's film stock (`crosstalk_matrix`), the film's own dye matrix under either light |
 | Settings ▸ Scanning light | White (a broadband panel: camera white balance in the decode, dye separation 1.1) or RGB (separate LEDs: a linear decode, no extra separation) |
 | Settings ▸ Accent | The colour of what is chosen: purple, blue, gold or teal |
+| Settings ▸ Vintage theme | The look of a minilab scanner's software around 2000 (a Windows 2000 desktop: grey bevelled buttons and panels, white sunken fields, navy title-bar headers, Tahoma). Only the look changes; every control stays where it is. The accent is fixed to navy while it is on |
 
 ## Saving a session
 
@@ -215,7 +222,7 @@ DumbConvert starts from a more film-like setup than NegPy's neutral defaults:
 
 | Setting | NegPy default | DumbConvert | Why |
 |---|---|---|---|
-| Look | Digital (a straight conversion) | Lab print | A straight scan conversion leaves out what printing on photo paper does to a negative's colour. Lab print adds it back, per film stock, from the makers' data sheets: a spectral simulation of each film exposed, scanned under a white LED by real camera sensors, and printed on the paper its maker pairs it with (`PRINT_CHARACTER` in `engine.py`, method in `tools/print_character/`). Kodak stocks turn yellows toward amber and blues toward teal with quieter greens; Fujifilm keeps lemon yellows and cooler greens. A stock with no data of its own gets its maker's average: Fujifilm's for Fujifilm stocks, Kodak's for the rest. 70 % of the measured hue turns, with the overall colourfulness left as it is; a colour is only ever made quieter, never stronger. |
+| Look | Digital (a straight conversion) | Lab print | A straight scan conversion leaves out what printing on photo paper does to a negative's colour. Lab print adds it back, per film stock, from the makers' data sheets: a spectral simulation of each film exposed, scanned under a white LED by real camera sensors, and printed on the paper its maker pairs it with (`PRINT_CHARACTER` in `engine.py`, method in `tools/print_character/`). Kodak stocks turn yellows toward amber and blues toward teal with quieter greens; Fujifilm keeps lemon yellows and cooler greens. A stock with no data of its own gets its maker's average: Fujifilm's for Fujifilm stocks, Kodak's for the rest. With no film stock chosen there is no character to add: the conversion stays straight, so choosing the film is what brings its look. 70 % of the measured hue turns, with the overall colourfulness left as it is; a colour is only ever made quieter, never stronger. |
 | Crosstalk | off | the film's dye matrix (Generic C41 or the roll's stock), 1.0 | Under white light a camera mixes the dye layers a little; the film's own matrix unmixes the film. |
 | Dye Separation | 1.0 | 1.1 (white light) | A small overall lift for what a broadband light and a Bayer sensor lose. |
 | Cast Removal | 0.5 | 0.2 | Less neutralizing keeps the film's own colour character. |

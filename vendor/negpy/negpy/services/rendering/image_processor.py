@@ -101,6 +101,9 @@ from negpy.infrastructure.loaders.helpers import (
     camera_xyz_matrix,
     get_best_demosaic_algorithm,
     is_xtrans,
+    libraw_rgb_cam,
+    native_markesteijn_passes,
+    xtrans_pattern,
 )
 from negpy.features.metadata.resolution import Resolution
 from negpy.services.export.print import PrintService
@@ -1089,7 +1092,8 @@ class ImageProcessor:
         """Decode one RAW to sensor-native (output_color=raw), linear RGB.
 
         `fast` allows a half-size decode (contact-sheet tiles), or a linear demosaic on
-        X-Trans, where half_size would distort colors (see _use_half_size_decode).
+        X-Trans, where half_size would distort colors (see _use_half_size_decode). A full X-Trans
+        decode runs Markesteijn in negpy_core (native_markesteijn_passes).
 
         `wb_override` decodes on someone else's white balance instead of this file's own.
         Frames of one bracket must share a scale or the exposure ratios solved between them
@@ -1136,8 +1140,11 @@ class ImageProcessor:
                 use_camera_wb_flag = False
                 wb_for_gain = None
             post_kw: Dict[str, Any] = {"half_size": True} if fast and _use_half_size_decode(raw) else {}
-            if fast and is_xtrans(raw):
-                # Markesteijn runs on one core; a shrunk render cannot tell linear interpolation from it
+            # LibRaw runs Markesteijn on one core. A shrunk render cannot tell linear interpolation
+            # from it; a full one runs it in negpy_core, from LibRaw's linear decode, whose sites
+            # keep LibRaw's own scaled values.
+            native = None if fast else native_markesteijn_passes(raw, algo, highlight_mode)
+            if fast and is_xtrans(raw) or native:
                 algo = rawpy.DemosaicAlgorithm.LINEAR
             # NonStandardFileWrapper has no camera calibration to read; its postprocess ignores user_sat anyway.
             user_sat = None if isinstance(raw, NonStandardFileWrapper) else _user_sat(raw)
@@ -1156,6 +1163,8 @@ class ImageProcessor:
                 bright=highlight_reconstruction_bright_gain(wb_for_gain, highlight_mode),
                 **post_kw,
             )
+            if native:
+                rgb = negpy_core.xtrans_markesteijn(np.ascontiguousarray(rgb), xtrans_pattern(raw), libraw_rgb_cam(raw), native)
             rgb = ensure_rgb(rgb)
             # Sensor-native decode leaves the buffer in camera primaries, and the
             # transparency transfer needs the matrix to reach the working space.
