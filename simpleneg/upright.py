@@ -3,12 +3,14 @@
 One cue only: clear sky. A band of smooth, bright, blue picture along one side, and none along the
 opposite side, is sky, and that side goes up. Tried on six real rolls (about 200 frames, the right
 turn of each known from the finished frames of another converter) and on about 670 upright frames
-of other rolls turned all four ways, this found about one in six of the frames that needed a turn
-and was right 316 times out of 320. Other cues were tried and left out: brightness above vs below,
-texture (ground) below, long horizontal lines, overcast (white) sky, and small models fitted on many
-such cues. Each found a few more frames but was wrong far more often (a blue pool or bed sheet read
-as sky, a bright window at the side). A frame without clear sky gets no suggestion: people, rooms
-and overcast days still have to be turned by eye.
+of other rolls turned all four ways, it found about one in seven of the frames that needed a turn,
+and every turn it suggested (282) was right. Asking for less sky (a third of the side instead of
+half) found a few more, but also turned an upright building whose teal sky only partly read as sky.
+Other cues were tried and left out: brightness above vs below, texture (ground) below, long
+horizontal lines, overcast (white) sky, and small models fitted on many such cues. Each found a few
+more frames but was wrong far more often (a blue pool or bed sheet read as sky, a bright window at
+the side). A frame without clear sky gets no suggestion: people, rooms, overcast days and black and
+white still have to be turned by eye.
 
 Plain numpy, on the thumbnail the filmstrip already has (any size works: it is shrunk first).
 """
@@ -20,8 +22,7 @@ import numpy as np
 SIZE = 160              # the picture is shrunk to this long edge first: the thresholds below are for it
 TRIM = 0.08             # of each side, left out: film borders, light leaks, the rebate's edge
 BAND = 0.2              # how deep into the picture a side reaches
-MIN_SKY = 0.3           # sky needed in the side that goes up (of that band)
-MIN_SKY_UPSIDE_DOWN = 0.5  # more for half a turn: an upside-down frame is rare (a roll scanned the other way)
+MIN_SKY = 0.5           # at least half of the band along the side that goes up is clear sky
 OTHER_SIDE = 0.05       # the opposite side may have at most this much of it (sky above water stays put)
 NEIGHBOURS = 0.67       # the sides next to it must have clearly less (a corner of sky is no answer)
 _LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
@@ -66,6 +67,6 @@ def suggest_turn(rgb: np.ndarray) -> tuple[int, float] | None:
         sides.append((float(m[:d].mean()), float(m[-d:].mean()), float(light[:d].mean() - light[-d:].mean())))
     k = max(range(4), key=lambda i: sides[i][0])
     up, down, brighter = sides[k]
-    clear = (up >= (MIN_SKY_UPSIDE_DOWN if k == 2 else MIN_SKY) and down <= OTHER_SIDE * up and brighter > 0
+    clear = (up >= MIN_SKY and down <= OTHER_SIDE * up and brighter > 0
              and all(up * NEIGHBOURS > sides[o][0] for o in ((k + 1) % 4, (k + 3) % 4)))
     return (k, up) if clear and k else None

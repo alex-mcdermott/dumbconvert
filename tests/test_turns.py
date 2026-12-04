@@ -64,12 +64,14 @@ class SkyDetectorTest(unittest.TestCase):
         for k in range(4):
             self.assertIsNone(upright.suggest_turn(shown(pic, k)))
 
-    def test_upside_down_needs_more_sky(self):
-        # a patch of sky (40 % of the top edge): enough to turn a sideways frame, not an upside-down one
+    def test_a_patch_of_sky_is_no_answer(self):
+        # sky along 40 % of one side (between two buildings, say): not enough to say that side is up
         pic = ground(160, 240)
         pic[:60, 72:168] = landscape(60, 96, sky=1.0)
+        for k in range(4):
+            self.assertIsNone(upright.suggest_turn(shown(pic, k)))
+        pic[:60, 24:216] = landscape(60, 192, sky=1.0)      # along 80 % of it: that is sky above
         self.assertEqual(upright.suggest_turn(shown(pic, 1))[0], 3)
-        self.assertIsNone(upright.suggest_turn(shown(pic, 2)))
 
 
 def sky_negative(path, k: int):

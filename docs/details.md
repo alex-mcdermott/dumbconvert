@@ -122,12 +122,12 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
   ever turned without asking, because a guess from the picture is sometimes wrong: the person sees a
   wrong suggestion and unticks it, but a wrong turn made quietly would have to be found. Frames already
   turned, by you or in the scan's file (EXIF Orientation), are left as they are.
-  The one cue is **clear sky**: smooth, bright blue along one side of the picture and none along the
-  opposite side; that side goes up (half a turn needs more of it). On six real rolls (about 200 frames,
-  the right way up taken from their finished frames in another converter) it suggested 10 turns, all
-  right, but found only 10 of the 56 frames that needed one; on 670 more frames turned all four ways it
-  was right 306 times out of 310. Frames without clear sky (people, rooms, overcast days, black and
-  white) get no suggestion: turn those yourself. Brightness above vs below, texture below, long
+  The one cue is **clear sky**: smooth, bright blue along at least half of one side of the picture and
+  none along the opposite side; that side goes up. On six real rolls (about 200 frames, the right way
+  up taken from their finished frames in another converter) it suggested 8 turns, all right, but found
+  only 8 of the 56 frames that needed one; on 670 more frames turned all four ways its 274 suggestions
+  were all right (about one in seven of the turns needed). Frames without clear sky (people, rooms,
+  overcast days, black and white) get no suggestion: turn those yourself. Brightness above vs below, texture below, long
   horizontal lines, white sky and small trained models were also tried: each found a few more frames
   but turned far more the wrong way (a blue pool or bed sheet read as sky, a bright window at one side).
 - **Roll details**: film stock, camera, lens, date shot (2024 / 2024-06 / 2024-06-21), location

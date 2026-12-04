@@ -3249,6 +3249,7 @@ class SuggestTurnsDialog(QDialog):
         from PySide6.QtWidgets import QGridLayout
         super().__init__(parent)
         self.setWindowTitle("Suggest Turns")
+        self.setMinimumWidth(560)
         self.rows: list = []                            # (photo, tick box, turn box)
         n = len(found)
         lay = QVBoxLayout(self)
