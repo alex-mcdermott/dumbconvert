@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
-from . import engine, exif_panel, keys
+from . import engine, exif_panel, keys, rename
 
 APP_NAME = "DumbConvert"
 PREVIEW_SIZE = 1600   # long edge of the live preview
@@ -3061,7 +3061,10 @@ class ExportDialog(QDialog):
         tokens = QLabel(engine.NAME_TOKENS)
         tokens.setObjectName("hint")
         tokens.setWordWrap(True)
-        form.addRow("File name", self.pattern)
+        pattern_row = QHBoxLayout()
+        pattern_row.addWidget(self.pattern, 1)
+        pattern_row.addWidget(name_presets(self.pattern))
+        form.addRow("File name", pattern_row)
         form.addRow("", tokens)
         form.addRow("", self.example)
 
@@ -3126,8 +3129,7 @@ class ExportDialog(QDialog):
         for sig in (self.size.currentIndexChanged, self.fmt.currentIndexChanged, self.color.currentIndexChanged,
                     self.pattern.textChanged):
             sig.connect(self._update)
-        self._sample = extra.get("sample", {"name": "P1010264", "roll": "Roll 1", "film": "Kodak Gold 200",
-                                            "frame": "01", "camera": "Nikon FM2"})
+        self._sample = extra.get("sample", SAMPLE_TOKENS)
         self._update()
 
     def _choose_dest(self):
@@ -3395,6 +3397,157 @@ class CatalogOpener(QObject):
             QTimer.singleShot(300, lambda: self._open(path))
             return
         self.win.open_catalog(path)
+# What the file name example shows when no frame is open
+SAMPLE_TOKENS = {"name": "DSCF1234", "roll": "Kodak Gold 200 - 35mm - Roll 7", "roll_number": "7",
+                 "film": "Kodak Gold 200", "format": "35mm", "iso": "200", "frame": 12, "n": 12,
+                 "camera": "Nikon FM2", "lens": "50mm f/1.8", "date": "2024-06-21"}
+PREF_DEFAULTS.setdefault("rename", "")       # the last Rename Scans pattern
+
+
+def name_presets(edit: QLineEdit) -> QComboBox:
+    """The ready file name patterns (engine.NAME_PRESETS), beside a pattern field: picking one fills
+    the field in; the box shows the one the field holds, or "Custom"."""
+    box = exif_panel.ChevronCombo()
+    for label, pattern in engine.NAME_PRESETS.items():
+        box.addItem(label, pattern)
+    box.addItem("Custom", "")
+    box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)   # the pattern gets the room
+    box.setMinimumContentsLength(14)
+    box.setToolTip("Ready patterns: pick one, then change it if you like")
+
+    def show(text: str):
+        box.setCurrentIndex(box.findData(text) if text in engine.NAME_PRESETS.values() else box.count() - 1)
+    box.activated.connect(lambda i: edit.setText(box.itemData(i)) if box.itemData(i) else show(edit.text()))
+    edit.textChanged.connect(show)
+    show(edit.text())
+    return box
+
+
+class RenameScansDialog(QDialog):
+    """Rename Scans…: new names for the scan files on disk, every one shown before anything changes.
+    Names that cannot be (taken, twice in the batch, not a valid name) are marked, and Rename waits
+    until there are none. exec() returns UNDO when Undo Last Rename was chosen instead."""
+
+    UNDO = 2
+
+    def __init__(self, parent, what: str, frames: list[tuple[Path, dict]], start: int, pattern: str,
+                 roll_name: str = "", undo: str = ""):
+        """`frames`: each scan and its name tokens (MainWindow._tokens). `roll_name`: offered as the
+        roll's new name. `undo`: what Undo Last Rename would take back, "" when there is nothing."""
+        super().__init__(parent)
+        from PySide6.QtWidgets import QHeaderView, QTableWidget
+        self.setWindowTitle("Rename Scans")
+        self.setMinimumSize(640, 520)
+        self.frames = frames
+        self.sidecars = rename.find_sidecars([p for p, _ in frames])     # looked up once, not per letter
+        form = QFormLayout()
+        form.setVerticalSpacing(10)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.addRow("Rename", QLabel(what))
+
+        self.pattern = QLineEdit(pattern)
+        pattern_row = QHBoxLayout()
+        pattern_row.addWidget(self.pattern, 1)
+        pattern_row.addWidget(name_presets(self.pattern))
+        form.addRow("New name", pattern_row)
+        tokens = QLabel(engine.NAME_TOKENS)
+        tokens.setObjectName("hint")
+        tokens.setWordWrap(True)
+        form.addRow("", tokens)
+        self.start = QSpinBox()
+        self.start.setRange(0, 99999)
+        self.start.setFixedWidth(110)
+        self.start.setValue(start)
+        self.start.setToolTip("The first frame's number, for {frame} and {n}; the next ones count on")
+        form.addRow("First number", self.start)
+        self.rename_roll = QCheckBox(f"Also name the roll “{roll_name}”")
+        self.roll_name = roll_name
+        if roll_name:
+            form.addRow("", self.rename_roll)
+
+        self.table = QTableWidget(0, 2)
+        self.table.setHorizontalHeaderLabels(["Now", "New name"])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.table.setFocusPolicy(Qt.NoFocus)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideMiddle)
+        self.summary = QLabel("")
+        self.summary.setObjectName("hint")
+        self.summary.setWordWrap(True)
+        note = QLabel("Only the names change, never the files. Sidecars with the same name (.xmp, .acr, .pp3, "
+                      ".dop, .fprc, Capture One's settings) are renamed with their scan. Undo Rename names them back.")
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+
+        buttons = QHBoxLayout()
+        if undo:
+            back = button("Undo Last Rename", lambda: self.done(self.UNDO))
+            back.setToolTip(f"Name back {undo}")
+            buttons.addWidget(back)
+        buttons.addStretch(1)
+        buttons.addWidget(button("Cancel", self.reject))
+        self.go = button("Rename", self.accept)
+        self.go.setDefault(True)
+        self.go.setObjectName("primary")
+        buttons.addWidget(self.go)
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(self.table, 1)
+        lay.addWidget(self.summary)
+        lay.addWidget(note)
+        lay.addLayout(buttons)
+        self.pattern.textChanged.connect(self._update)
+        self.start.valueChanged.connect(self._update)
+        self.rename_roll.toggled.connect(self._update)
+        self._update()
+
+    def rows(self) -> list[rename.Row]:
+        """The renames as they stand: each scan, its new name, its sidecars, and what stops it."""
+        n0 = self.start.value()
+        pairs = [(p, engine.file_name(self.pattern.text(), {**t, "frame": n0 + i, "n": n0 + i}))
+                 for i, (p, t) in enumerate(self.frames)]
+        return rename.plan(pairs, self.sidecars)
+
+    def _update(self):
+        from PySide6.QtWidgets import QTableWidgetItem
+        rows = self.rows()
+        self.table.setRowCount(len(rows))
+        warn = QColor(COLORS["warn"])
+        for i, r in enumerate(rows):
+            old, new = QTableWidgetItem(r.old.name), QTableWidgetItem(r.new.name)
+            sides = [b.name for a, b in r.sidecars]
+            tip = "\n".join([r.new.name] + [f"+ {s}" for s in sides])
+            if sides:
+                new.setText(f"{r.new.name}   + {len(sides)} sidecar{'s' if len(sides) > 1 else ''}")
+            if r.problem:
+                new.setText(f"{r.new.name}   ⚠ {r.problem}")
+                new.setForeground(warn)
+                tip = r.problem
+            elif not r.changes:
+                new.setForeground(QColor(COLORS["muted"]))
+            new.setToolTip(tip)
+            old.setToolTip(str(r.old))
+            self.table.setItem(i, 0, old)
+            self.table.setItem(i, 1, new)
+        bad = sum(1 for r in rows if r.problem)
+        moving = [r for r in rows if r.changes]
+        sides = sum(len(r.moves()) - r.changes for r in rows)
+        if bad:
+            text = f"{bad} name{'s' if bad > 1 else ''} cannot be used (marked ⚠): change the pattern or the first number."
+        elif not moving:
+            text = "Every scan already has this name."
+        else:
+            text = (f"{len(moving)} scan{'s' if len(moving) > 1 else ''} will be renamed"
+                    + (f", with {sides} sidecar{'s' if sides > 1 else ''}." if sides else "."))
+        self.summary.setText(text)
+        self.go.setEnabled(not bad and bool(moving or self.renames_roll()))
+
+    def renames_roll(self) -> bool:
+        return bool(self.roll_name) and self.rename_roll.isChecked()
 
 
 class MainWindow(QMainWindow):
@@ -3617,6 +3770,8 @@ class MainWindow(QMainWindow):
             "contact_sheet": (self.open_contact_sheet, None),
             "geotag": (self.geotag_roll, None),
             "geotag_import": (self.import_geotags, None),
+            "rename_scans": (self.open_rename_scans, None),
+            "undo_rename": (self.undo_rename, None),
             "keys": (lambda: self.set_tab(2), None),
         }
         for field_ in self.STEPPERS:               # density_up / density_down, ...
@@ -4383,6 +4538,9 @@ class MainWindow(QMainWindow):
         self.roll_flat_box.activated.connect(
             lambda _i: self.group and self.set_roll_flat(self.group, self.roll_flat_box.currentData()))
         lay.addWidget(self.roll_flat_box)
+        rename_btn = button("Rename Scans…", lambda: self.open_rename_scans(list(self.group.photos) if self.group else []))
+        rename_btn.setToolTip("Give this roll's scan files new names, like 'Kodak Gold 200 - 35mm - Roll 7 - 12'")
+        lay.addWidget(rename_btn)
         p.setVisible(False)
         return p
 
@@ -5173,6 +5331,8 @@ class MainWindow(QMainWindow):
         here = self.photos[self.grid.row(self.grid.itemAt(pos))]
         if here.missing:
             m.addAction("Locate…", lambda: self.locate_missing(here))
+        sel = [self.photos[self.grid.row(i)] for i in self.grid.selectedItems()]
+        m.addAction(f"Rename {n} Scans…" if n > 1 else "Rename Scan…", lambda: self.open_rename_scans(sel))
         m.addSeparator()
         m.addAction(f"Remove {n} Frames from List" if n > 1 else "Remove Frame from List", self.remove_selected_frames)
         m.exec(self.grid.viewport().mapToGlobal(pos))
@@ -5181,6 +5341,9 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         if g.kind == "roll":
             m.addAction("Contact Sheet…", lambda: self.open_contact_sheet(g))
+        if g.photos:
+            m.addAction("Rename Scans…", lambda: self.open_rename_scans(list(g.photos)))
+        if g.kind == "roll" or g.photos:
             m.addSeparator()
         lens = m.addMenu("Lens Correction")
         own = g.flat_field or ""
@@ -7970,14 +8133,26 @@ class MainWindow(QMainWindow):
         box.exec()
         return box.clickedButton() is go
 
-    def _tokens(self, p: Photo) -> dict:
+    def _tokens(self, p: Photo, number: int | None = None) -> dict:
+        """What a file name pattern can use (engine.NAME_TOKENS). `number`: the frame's number,
+        else its place in its roll."""
         g = p.group
-        roll = g and g.kind == "roll"
+        roll = g.name if g and g.kind == "roll" else ""
+        stock_id = self.exif_value(p, "film_stock_id")
+        stock = engine.stock_by_id(stock_id) if stock_id else None
+        iso = (stock or {}).get("iso")
+        if number is None:
+            number = g.photos.index(p) + 1 if g else ""
         return {"name": p.path.stem,
-                "roll": g.name if roll else "",
-                "film": (g.stock or {}).get("displayName", "") if roll else "",
-                "frame": f"{g.photos.index(p) + 1:02d}" if g else "",
-                "camera": g.camera if roll else ""}
+                "roll": roll,
+                "roll_number": engine.roll_number(roll) or engine.roll_number(p.path.stem),
+                "film": stock["displayName"] if stock else "",
+                "format": engine.film_format(roll, p.path.stem, stock=stock),
+                "iso": str(round(iso * 2 ** (g.push_pull if g else 0))) if iso else "",   # as shot: pushed 400 -> 800
+                "frame": number, "n": number,
+                "camera": self.exif_value(p, "camera_model"),
+                "lens": self.exif_value(p, "lens_model"),
+                "date": self.exif_value(p, "capture_date")}
 
     def _export(self, photos: list[Photo], trash: bool = False):
         """Export these frames. `trash`: move each original to the Trash once its own export succeeded."""
@@ -8154,6 +8329,243 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Contact sheet of {g.name}: {n} sheet{'s' if n > 1 else ''} → {result[0].parent}")
         if reveal:
             show_in_file_manager(str(result[0] if n == 1 else result[0].parent))
+
+    # ----- Rename Scans: new names for the scan files on disk ----------------------------------
+    # The one place the scans themselves change, and only their names, when asked (rename.py does
+    # the renaming, both ways, all or nothing). The last batch is kept in the app's data folder, so
+    # Undo Rename can name it back, also after a restart.
+    def _rename_log_path(self) -> Path:
+        return self._recovery_path().with_name("last_rename.json")
+
+    def _rename_busy(self) -> str:
+        """Why the scans cannot be renamed right now ("" when they can): something is reading them."""
+        if self._export_left > 0 or self._sheets:
+            return "Wait until the export is done, then rename the scans."
+        if any(g.analyzing for g in self.groups) or any(not (p.ok or p.failed) for p in self.all_photos()):
+            return "Wait until the frames have loaded, then rename the scans."
+        return ""
+
+    def open_rename_scans(self, photos: list[Photo] | None = None):
+        """Rename Scans…: the given frames, else the selected frames (several), else the whole roll."""
+        if photos is None:
+            sel = [self.photos[self.grid.row(i)] for i in self.grid.selectedItems()]
+            photos = sel if len(sel) > 1 else list(self.photos)
+        if not photos:
+            self.statusBar().showMessage("Add a roll first: there are no scans to rename.", 5000)
+            return
+        busy = self._rename_busy()
+        if busy:
+            self.statusBar().showMessage(busy, 5000)
+            return
+        g = photos[0].group
+        photos = sorted(photos, key=lambda p: g.photos.index(p) if p in g.photos else 0)
+        whole = len(photos) == len(g.photos)
+        what = (f"{g.name}  ·  all {len(photos)} frames" if whole and g.kind == "roll" else
+                f"{len(photos)} frame{'s' if len(photos) != 1 else ''}" + (f" of {g.name}" if g.kind == "roll" else ""))
+        frames = [(p.path, self._tokens(p)) for p in photos]
+        roll_name = ""
+        if g.kind == "roll" and whole:               # the roll named like its frames: "<Film> - <format> - Roll N"
+            t = frames[0][1]
+            if t["film"] and t["roll_number"]:
+                roll_name = engine.file_name("{film} - {format} - Roll {roll_number}", t)
+                roll_name = "" if roll_name == g.name else roll_name
+        log = rename.load_log(self._rename_log_path())
+        undo = f"{len(log['moves'])} file{'s' if len(log['moves']) != 1 else ''}" if log else ""
+        pattern = pref("rename") or engine.NAME_PRESETS["Film - Format - Roll - Frame"]
+        dlg = RenameScansDialog(self, what, frames, g.photos.index(photos[0]) + 1, pattern, roll_name, undo)
+        result = dlg.exec()
+        if result == RenameScansDialog.UNDO:
+            self.undo_rename()
+            return
+        if not result:
+            return
+        set_pref("rename", dlg.pattern.text())
+        self.rename_scans(dlg.rows(), (g, roll_name) if dlg.renames_roll() else None)
+
+    def _settle_files(self):
+        """Let renders that are reading a scan finish first (Windows cannot rename an open file)."""
+        for pool in (self.pool, self.preview_pool, self.zoom_pool):
+            if pool is not None:
+                pool.waitForDone(30000)
+
+    def rename_scans(self, rows: list, roll: tuple | None = None) -> bool:
+        """Rename the scans (rename.plan's rows) and their sidecars, then follow them: the frames keep
+        their adjustments, history and EXIF under their new names. `roll`: (group, its new name)."""
+        bad = [r for r in rows if r.problem]
+        if bad:
+            self.statusBar().showMessage(f"Not renamed: {bad[0].old.name}: {bad[0].problem}", 6000)
+            return False
+        moves = [m for r in rows for m in r.moves()]
+        if moves:
+            self._settle_files()
+            try:
+                rename.rename(moves)
+            except rename.RenameError as err:
+                self._rename_failed(err)
+                return False
+        extra = {}
+        if roll:
+            g, name = roll
+            extra["roll"] = [g.name, name]
+            g.name = name
+            self._refresh_group_item(g)
+        if moves or roll:
+            try:
+                rename.save_log(self._rename_log_path(), moves, extra)
+            except OSError:
+                pass
+        self._follow_renamed(dict(moves))
+        scans = sum(1 for r in rows if r.changes)
+        sides = len(moves) - scans
+        self.statusBar().showMessage(f"Renamed {scans} scan{'s' if scans != 1 else ''}"
+                                     + (f" and {sides} sidecar{'s' if sides != 1 else ''}" if sides else "")
+                                     + (f"; the roll is now {roll[1]}" if roll else "") + ".", 8000)
+        self._show_undo_rename(bool(moves))
+        return True
+
+    def undo_rename(self) -> bool:
+        """Name the last renamed batch back (Undo Rename), if its files are still where it left them."""
+        log = rename.load_log(self._rename_log_path())
+        if not log:
+            self.statusBar().showMessage("There is no rename to undo.", 4000)
+            self._show_undo_rename(False)
+            return False
+        busy = self._rename_busy()
+        if busy:
+            self.statusBar().showMessage(busy, 5000)
+            return False
+        moves = log["moves"]
+        problem = rename.check(moves)
+        if problem:
+            self._rename_message("The last rename cannot be undone.",
+                                 f"{problem}: the files changed since. Nothing was renamed.")
+            return False
+        back = rename.undo_moves(moves)
+        self._settle_files()
+        try:
+            rename.rename(back)
+        except rename.RenameError as err:
+            self._rename_failed(err)
+            return False
+        self._rename_log_path().unlink(missing_ok=True)
+        old_new = log.get("roll")
+        for g in self.groups:
+            if old_new and g.name == old_new[1] and any(p.path in dict(back) for p in g.photos):
+                g.name = old_new[0]
+                self._refresh_group_item(g)
+        self._follow_renamed(dict(back))
+        self._show_undo_rename(False)
+        n = len(moves)
+        self.statusBar().showMessage(f"Undid the rename: {n} file{'s' if n != 1 else ''} have their old names again.", 6000)
+        return True
+
+    def _rename_failed(self, err: "rename.RenameError"):
+        if err.not_undone:
+            self._rename_message("The scans could not all be renamed, nor all named back.",
+                                 f"{err}\n\nThese files kept the name shown after the arrow:\n"
+                                 + "\n".join(f"{a.name} → {b.name}" for a, b in err.not_undone[:12]))
+        else:
+            self._rename_message("The scans could not be renamed.", f"{err}\n\nNothing was renamed: every file has its old name.")
+
+    def _rename_message(self, text: str, detail: str):
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.NoIcon)
+        box.setText(text)
+        box.setInformativeText(detail)
+        box.addButton("OK", QMessageBox.AcceptRole)
+        box.open()
+
+    def _show_undo_rename(self, on: bool):
+        """Undo Rename in the status bar, after a rename (also in the Rename Scans window and on a key)."""
+        b = getattr(self, "_undo_rename_btn", None)
+        if b is None and on:
+            b = self._undo_rename_btn = button("Undo Rename", self.undo_rename)
+            b.setToolTip("Give the scans just renamed their old names back")
+            self.statusBar().addPermanentWidget(b)
+        if b is not None:
+            b.setVisible(on)
+
+    def _follow_renamed(self, moved: dict):
+        """Frames whose scans were renamed ({old path: new path}) use the new names: everywhere a
+        path is kept (the frame, the window's and the engine's caches, the saved session and the
+        recovery file). Settings, history and EXIF belong to the frame and stay as they are."""
+        for p in self.all_photos():
+            new = moved.get(p.path)
+            if new is None:
+                continue
+            old, p.path = p.path, new
+            engine.scan_renamed(old, new)
+            if old in self._src_long:
+                self._src_long[new] = self._src_long.pop(old)
+            if old in self._prefetched:
+                self._prefetched.discard(old)
+                self._prefetched.add(new)
+            if p.item is not None:
+                p.item.setToolTip(new.name)
+                if p.failed:
+                    p.item.setText("⚠ " + new.name)
+        self._repoint_saved_session(moved)
+        self.update_nav()
+        self._write_recovery()
+
+    def _repoint_saved_session(self, moved: dict):
+        """The saved session (the save icon) names the scans by path: give it the new names too,
+        or restoring it would find the frames gone."""
+        import json
+        if self._catalog:
+            return self._repoint_catalog(moved)
+        path = self._session_path()
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return
+        names = {str(a): str(b) for a, b in moved.items()}
+        before = self._session_text(data)
+        hit = False
+        for gd in data.get("groups", []):
+            for ph in gd.get("photos", []):
+                if ph.get("path") in names:
+                    ph["path"] = names[ph["path"]]
+                    hit = True
+        if not hit:
+            return
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            tmp.replace(path)
+        except OSError:
+            return
+        if self._saved_text == before:               # it was this session: still saved
+            self._saved_text = self._session_text(data)
+        self._update_saved_mark()
+
+    def _repoint_catalog(self, moved: dict):
+        """The open catalog names the scans too (relative to its folder): the new names go in, and
+        a catalog that was saved stays saved."""
+        import json
+        path = self._catalog
+        base = path.parent
+        key = lambda p: os.path.normcase(os.path.normpath(str(p)))      # noqa: E731
+        names = {key(a): str(b) for a, b in moved.items()}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            before = self._session_text(read_catalog(path))
+        except (OSError, ValueError):
+            return
+
+        def swap(v):
+            new = names.get(key(local_path(v, base)[0]))
+            return portable_path(new, base) if new else v
+        data = catalog_paths(raw, swap)
+        if data == raw:
+            return
+        try:
+            write_atomic(path, json.dumps(data, indent=1, ensure_ascii=False))
+        except (OSError, ValueError):
+            return
+        if self._saved_text == before:               # it was this session: still saved
+            self._saved_text = self._session_text(read_catalog(path))
+        self._update_saved_mark()
 
 
 # The look: a grey window with black, borderless sections; a deep purple for anything chosen.
