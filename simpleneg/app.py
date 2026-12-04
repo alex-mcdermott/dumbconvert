@@ -543,13 +543,25 @@ FILE_MANAGER = {"darwin": "Finder", "win32": "Explorer"}.get(sys.platform, "file
 TRASH_NAME = {"win32": "Recycle Bin"}.get(sys.platform, "Trash")
 
 
+def natural_key(p: Path) -> list:
+    """Sort key for the order a person reads names in: "frame 2" before "frame 10", case ignored."""
+    import re
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t.casefold()) for t in re.split(r"(\d+)", Path(p).name)]
+
+
 def natural_sorted(paths) -> list[Path]:
     """Paths in the order a person reads them: "frame 2" before "frame 10", case ignored."""
-    import re
+    return sorted(paths, key=natural_key)
 
-    def key(p: Path):
-        return [(0, int(t), "") if t.isdigit() else (1, 0, t.casefold()) for t in re.split(r"(\d+)", p.name)]
-    return sorted(paths, key=key)
+
+def restored_order(entries: list[dict]) -> list[dict]:
+    """A saved roll's frames in film order. Sessions saved before frames were put in film order kept
+    them as text sorts them (1, 10, 11, 2, ...): such a roll is put in film order. Any other order
+    is kept as it was saved."""
+    names = [Path(e["path"]).name.casefold() for e in entries]
+    if names != sorted(names):
+        return entries
+    return sorted(entries, key=lambda e: natural_key(e["path"]))
 
 
 def move_to_trash(path: Path) -> bool:
@@ -5049,7 +5061,7 @@ class MainWindow(QMainWindow):
             for k in ("stock_id", "no_stock", "camera", "lens", "date", "location", "location_label", "push_pull"):
                 setattr(g, k, gd.get(k, getattr(g, k)))
             self._add_group(g, [])
-            for e in entries:
+            for e in restored_order(entries):
                 photo = Photo(path=Path(e["path"]), group=g)
                 try:
                     photo.settings = engine.Settings(**{k: tuples(v) for k, v in e.get("settings", {}).items() if k in fields_})

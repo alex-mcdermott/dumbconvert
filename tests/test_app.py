@@ -717,6 +717,12 @@ class FrameOrderTest(unittest.TestCase):
             self.assertEqual([f.stem[-2:].strip() for f in loose], ["1", "2", "10"])
 
 
+    def test_a_session_saved_in_text_order_comes_back_in_film_order(self):
+        text = [{"path": f"E:/Film/Roll 7/Roll 7 - {n}.raf"} for n in (1, 10, 11, 2, 3)]
+        self.assertEqual([e["path"][-6:-4].strip(" -") for e in app.restored_order(text)], ["1", "2", "3", "10", "11"])
+        own = [{"path": f"E:/Film/Roll 7/Roll 7 - {n}.raf"} for n in (3, 1, 2)]      # not text order: kept
+        self.assertEqual(app.restored_order(own), own)
+
 class RollNameTest(AppTestCase):
     """Roll names come from folder names: a long one is cut short, and the pencil renames the roll."""
 
