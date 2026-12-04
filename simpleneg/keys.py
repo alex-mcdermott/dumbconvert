@@ -74,6 +74,7 @@ ACTIONS = [
     Action("rotate_left", "Rotate left", "↺ 90°", "geometry"),
     Action("rotate_right", "Rotate right", "↻ 90°", "geometry"),
     Action("mirror", "Mirror", "Mirror", "geometry"),
+    Action("suggest_turns", "Suggest turns for this roll (frames that look sideways)…", "Turns", "geometry"),
     Action("tilt_left", "Straighten 0.1° counter-clockwise", "↺ 0.1°", "geometry", True, "1°"),
     Action("tilt_right", "Straighten 0.1° clockwise", "↻ 0.1°", "geometry", True, "1°"),
     Action("auto_straighten", "Auto straighten", "Level", "geometry"),

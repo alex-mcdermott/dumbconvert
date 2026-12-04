@@ -62,7 +62,7 @@ The defaults:
 The six corrections sit under the left hand (Q W E above A S D), so it never has to move: hold one and
 press ↑ or ↓ with the right hand, which is on the arrows anyway to move through the frames. Each colour is one control with two directions: less
 cyan is more red, which is why the on-screen C column has a cyan + and a red −. Unassigned actions you can
-put on a key: one-step + / − keys for every correction, copy, paste, undo, redo, export, Rename Scans, Undo Rename.
+put on a key: one-step + / − keys for every correction, copy, paste, undo, redo, export, Rename Scans, Undo Rename, Suggest Turns.
 
 Always the same (Ctrl instead of Cmd on Windows and Linux): Cmd+Z / Cmd+Shift+Z undo/redo, Cmd+C / Cmd+V copy/paste settings, Cmd+A select every frame
 (then any correction changes them all), Cmd+E export, Esc to leave a text field. Letters typed in text fields
@@ -185,9 +185,22 @@ gets that point's place, altitude and time.
 - **Turned scans**: a scan whose file says how it should be shown (EXIF Orientation, for example a raw
   turned or flipped in Lightroom) opens that way, and Rotate (J / L) and Mirror (M) turn it from there.
   A camera scan without it opens as the camera saw it, so a portrait frame comes in sideways: select
-  the portrait frames and press J or L once to turn them all. Which way is up is not guessed from the
-  picture: tried on six real rolls with brightness, colour and texture (sky above, ground below), it
-  turned about one frame per roll the wrong way (a blue pool read as sky, a person with no sky at all).
+  the portrait frames and press J or L once to turn them all, or let Suggest Turns find some of them.
+- **Suggest Turns** (right-click a roll, or put it on a key in the Keys tab): looks for frames of the roll
+  that are sideways or upside down and lists them, each shown turned the suggested way, with a tick
+  (on to begin with) and a choice of turn (left, right, 180°). **Turn N Frames** turns the ticked ones
+  (the same rotation Rotate sets), and one Undo turns them all back. Cancel changes nothing. Nothing is
+  ever turned without asking, because a guess from the picture is sometimes wrong: the person sees a
+  wrong suggestion and unticks it, but a wrong turn made quietly would have to be found. Frames already
+  turned, by you or in the scan's file (EXIF Orientation), are left as they are.
+  The one cue is **clear sky**: smooth, bright blue along at least half of one side of the picture and
+  none along the opposite side; that side goes up. On six real rolls (about 200 frames, the right way
+  up taken from their finished frames in another converter) it suggested 8 turns, all right, but found
+  only 8 of the 56 frames that needed one; on 670 more frames turned all four ways its 274 suggestions
+  were all right (about one in seven of the turns needed). Frames without clear sky (people, rooms,
+  overcast days, black and white) get no suggestion: turn those yourself. Brightness above vs below, texture below, long
+  horizontal lines, white sky and small trained models were also tried: each found a few more frames
+  but turned far more the wrong way (a blue pool or bed sheet read as sky, a bright window at one side).
 - **Roll details**: film stock, camera, lens, date shot (2024 / 2024-06 / 2024-06-21), location
   and push/pull, and under **More details** format, process, lab, focal length, aperture, scanner,
   keywords and notes, all written into exported files. Below them, the roll's **lens correction**: none,
