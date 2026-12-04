@@ -543,6 +543,15 @@ FILE_MANAGER = {"darwin": "Finder", "win32": "Explorer"}.get(sys.platform, "file
 TRASH_NAME = {"win32": "Recycle Bin"}.get(sys.platform, "Trash")
 
 
+def natural_sorted(paths) -> list[Path]:
+    """Paths in the order a person reads them: "frame 2" before "frame 10", case ignored."""
+    import re
+
+    def key(p: Path):
+        return [(0, int(t), "") if t.isdigit() else (1, 0, t.casefold()) for t in re.split(r"(\d+)", p.name)]
+    return sorted(paths, key=key)
+
+
 def move_to_trash(path: Path) -> bool:
     """Move a file to the system's Trash, where it can be put back. False when the system has no
     Trash for it (some network drives, a sandbox): the file is then left where it is, never deleted."""
@@ -4646,12 +4655,16 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _images_in(paths: list[Path]) -> list[Path]:
+        """The scans in these folders and files, in film order: "Roll 1 - 2" before "Roll 1 - 10",
+        as Finder and Explorer show them. Loose files are put in that order too (Explorer hands a
+        drop over starting from the file that was dragged, not the first one)."""
+        def scan(f: Path) -> bool:
+            return f.is_file() and f.suffix.lower() in engine.IMAGE_EXTENSIONS and not f.name.startswith(".")
         out = []
         for p in paths:
-            for f in (sorted(p.iterdir()) if p.is_dir() else [p]):
-                if f.is_file() and f.suffix.lower() in engine.IMAGE_EXTENSIONS and not f.name.startswith("."):
-                    out.append(f)
-        return out
+            if p.is_dir():
+                out += [f for f in natural_sorted(p.iterdir()) if scan(f)]
+        return out + natural_sorted(f for f in paths if not f.is_dir() and scan(f))
 
     def add_rolls(self, paths: list[Path]):
         """Each dropped folder is one roll; loose files dropped together are one roll."""
