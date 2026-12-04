@@ -111,6 +111,12 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
   and straightening always stay per frame.
 - **Straighten**: ±15° slider, or **Auto**, which levels the picture using the film frame's edges.
   The empty corners are cropped away.
+- **Turned scans**: a scan whose file says how it should be shown (EXIF Orientation, for example a raw
+  turned or flipped in Lightroom) opens that way, and Rotate (J / L) and Mirror (M) turn it from there.
+  A camera scan without it opens as the camera saw it, so a portrait frame comes in sideways: select
+  the portrait frames and press J or L once to turn them all. Which way is up is not guessed from the
+  picture: tried on six real rolls with brightness, colour and texture (sky above, ground below), it
+  turned about one frame per roll the wrong way (a blue pool read as sky, a person with no sky at all).
 - **Roll details**: film stock, camera, lens, date shot (2024 / 2024-06 / 2024-06-21), location
   and push/pull, all written into exported files.
 

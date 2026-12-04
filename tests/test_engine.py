@@ -251,6 +251,46 @@ class OriginalScanTest(unittest.TestCase):
         self.assertEqual(turned.shape[:2], (w, h))
 
 
+class OrientationTagTest(unittest.TestCase):
+    """A scan whose file says how to show it (EXIF Orientation: a raw turned or flipped in Lightroom, as a
+    portrait frame or the emulsion side) opens that way, and Rotate and Mirror turn it from there."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tifffile
+        cls.f = test_file()
+        cls.base = render(cls.f, engine.Settings(), 600)
+        scan = tifffile.imread(cls.f)
+        cls.tagged = {}
+        for tag in (2, 3, 5, 6, 7):
+            path = TMP / f"orientation-{tag}.tif"
+            tifffile.imwrite(path, scan, photometric="rgb", extratags=[(274, "H", 1, tag, True)])
+            cls.tagged[tag] = path
+
+    def assertSamePicture(self, a, b, msg):
+        self.assertEqual(a.shape, b.shape, msg)
+        # the same picture differs by resampling only (~1 level); a wrong turn or flip by 20 or more
+        self.assertLess(np.abs(a - b).mean(), 5, msg)
+
+    def test_a_tagged_scan_opens_as_tagged(self):
+        # tag -> the untagged picture turned (quarter turns counter-clockwise) and flipped like it
+        for tag, k, flip, name in ((2, 0, True, "mirror"), (3, 2, False, "180°"), (6, 3, False, "90° CW"),
+                                   (7, 1, True, "mirror and 90° CW"), (5, 3, True, "mirror and 270° CW")):
+            want = np.rot90(self.base, k)
+            want = want[:, ::-1] if flip else want
+            self.assertSamePicture(render(self.tagged[tag], engine.Settings(), 600), want, f"tag {tag}: {name}")
+
+    def test_rotate_and_mirror_stack_on_the_tag(self):
+        tagged = render(self.tagged[6], engine.Settings(), 600)
+        self.assertSamePicture(render(self.tagged[6], engine.Settings(rotation=1), 600), self.base,
+                               "a turn to the left should undo the tag's turn to the right")
+        self.assertSamePicture(render(self.tagged[6], engine.Settings(rotation=2), 600), np.rot90(tagged, 2),
+                               "two turns of the tagged scan")
+        # Lightroom's portrait frames of a flipped scan (tag 7): one turn left and Mirror give the scan back
+        self.assertSamePicture(render(self.tagged[7], engine.Settings(rotation=1, mirror=True), 600), self.base,
+                               "turn and mirror should undo the tag's")
+
+
 class GpuTest(unittest.TestCase):
     """The viewer renders on the graphics card: the same picture as the CPU (the reference), framing
     must still not change the colours, and a failing card falls back to the CPU."""
