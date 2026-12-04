@@ -102,6 +102,43 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
   frames it reached. Roll details say so in the status bar.
 - **Roll details** fold away (ROLL DETAILS), so a session with several rolls keeps the list in view.
 
+### Dates and places from a geotagging app
+
+DumbConvert does not put frames on a map itself; a geotagging app does that, by default the free
+[Geotagger](https://github.com/alex-mcdermott/Image-GeoTagger-GUI). Its film mode places the scans along
+the GPX track you recorded while shooting (a phone app such as a hiking or running logger): each frame
+gets that point's place, altitude and time.
+
+- **Settings › Dates and places › Geotagging app**: found by itself where Geotagger installs
+  (`%LOCALAPPDATA%\Programs\Geotagger\Geotagger.exe` on Windows, `/Applications` on a Mac, `geotagger` on the
+  PATH on Linux); **Choose…** picks it, or any other app that opens a folder given on its command line
+  (`app <folder> [track.gpx …]`) and writes standard EXIF / XMP.
+- **Right-click a roll › Geotag in Geotagger…** (or its key, unbound at first, in the Keys tab): choose
+  the GPX tracks (optional; the folder is remembered) and the app opens with the roll's folder. Place the
+  frames, **save there and close the app**: DumbConvert notices and imports at once. DumbConvert keeps
+  working meanwhile.
+- **Right-click a roll › Import Dates and Places** reads them again at any time: after tagging later, or
+  with another app.
+- Each frame gets its **own** date and place (the Exif tab shows them as the frame's values). An import
+  replaces what an earlier import set; a value you typed or picked in DumbConvert is kept, and the status
+  bar says how many were (Clear Selected, then import, to take the scans' ones).
+- **Date and time**: an imported date keeps its time of day and its offset from UTC
+  (`2024-06-21 14:32:05+02:00`). The Exif tab then shows the time beside the date and you can change it;
+  the export writes *DateTimeOriginal* + *OffsetTimeOriginal*, XMP *DateCreated*, and the GPS time (UTC).
+  The altitude goes in as *GPSAltitude*; typing or picking another place drops it.
+- **What is read**: the scan's XMP sidecar first (`frame.xmp`, also `frame.raf.xmp`), then the scan's own
+  EXIF (DNG, TIFF, JPEG, and the JPEG preview inside a Fujifilm RAF). No exiftool is needed.
+- **The scan's own date and GPS are never taken for the film's.** The camera that photographed the negative
+  wrote its own *DateTimeOriginal* (when the scan was made), and with a phone link the GPS of the desk it
+  stood on. So a date only counts when it differs from the scan's *DateTimeDigitized*, which geotagging
+  apps leave alone (a file without one: only a date with its UTC offset counts). A place counts unless it is
+  the scanning camera's fix: a GPS time within a day of the scan, beside a date that was not changed. A pin
+  set by hand (no GPS time) and a place from the film's track always count.
+- Geotagger writes into DNG, TIFF and JPEG scans; a RAF gets a sidecar, the file itself or both, as its
+  setting *Saving locations* says. All three are read. Turn on its film mode (Ctrl+M) before placing scans:
+  without it a scan keeps the scanning time, and only its place comes in. A TIFF export carries the GPS in
+  its XMP only (as before).
+
 ## Editing tools
 
 - **Undo / Redo** (Cmd+Z / Cmd+Shift+Z), per frame. An edit becomes one step once you pause.

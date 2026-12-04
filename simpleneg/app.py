@@ -621,6 +621,7 @@ def button(text: str, slot=None, name: str = "") -> QPushButton:
 # Preferences: the few choices that outlive a session (the Settings tab). Stored by macOS in
 # ~/Library/Preferences, next to the key bindings and the camera / lens presets.
 PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple"}
+PREF_DEFAULTS.update(geotag_app="", gpx_folder="")    # the geotagging app chosen in Settings; where GPX tracks were
 
 
 def pref(key: str):
@@ -3442,6 +3443,8 @@ class MainWindow(QMainWindow):
             "redo": (self.redo, None),
             "export": (self.open_export, None),
             "contact_sheet": (self.open_contact_sheet, None),
+            "geotag": (self.geotag_roll, None),
+            "geotag_import": (self.import_geotags, None),
             "keys": (lambda: self.set_tab(2), None),
         }
         for field_ in self.STEPPERS:               # density_up / density_down, ...
@@ -4314,6 +4317,11 @@ class MainWindow(QMainWindow):
         row(lay, "Lenses", "The lenses offered when you fill in a roll's details.",
             button("Edit…", lambda: edit("lenses", "Lens Presets")))
 
+        # Dates and places
+        lay = section("Dates and places")
+        self.geotag_label = row(lay, "Geotagging app", "", button("Choose…", self.choose_geotag_app))
+        self._show_geotag_app()
+
         # About
         lay = section("About")
         try:
@@ -4781,6 +4789,7 @@ class MainWindow(QMainWindow):
         if g.kind == "roll":
             m.addAction("Contact Sheet…", lambda: self.open_contact_sheet(g))
             m.addSeparator()
+        self._geotag_menu(m, g)
         m.addAction("Remove Roll from List…" if g.kind == "roll" else "Remove All Single Frames from List…",
                     lambda: self.confirm_remove_group(g))
         m.exec(pos)
@@ -6234,6 +6243,7 @@ class MainWindow(QMainWindow):
     def exif_fields(self, p: Photo) -> dict:
         """Everything written into this frame's exported file."""
         f = {k: self.exif_value(p, k) for k in exif_panel.KEYS}
+        f["gps_alt"] = p.exif.get("gps_alt", "") if p.exif.get("gps") else ""    # known only with its own place
         f["push_pull"] = p.group.push_pull if p.group else 0
         return f
 
@@ -6265,7 +6275,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"“{value}” is not a date I understand. Try 21/06/2024 or 2024-06-21.")
                 self.refresh_exif()
                 return
-            value = iso                           # always written as YYYY-MM-DD: what Photos reads
+            value = iso                           # always written as YYYY-MM-DD (+ time): what Photos reads
         if key == "gps" and str(value).strip() and engine.parse_gps(str(value)) is None:
             self.statusBar().showMessage("Those coordinates were not understood. Paste e.g. 35.0116, 135.7681")
             self.refresh_exif()
@@ -6277,6 +6287,7 @@ class MainWindow(QMainWindow):
         for p in ps:
             if key == "gps":
                 p.exif.pop("gps_label", None)     # typed coordinates: no place name to show
+                p.exif.pop("gps_alt", None)       # nor the altitude of the place before
             if str(value).strip():
                 p.exif[key] = value
             else:
@@ -6293,6 +6304,8 @@ class MainWindow(QMainWindow):
                 p.exif["gps_label"] = fields["gps_label"]
             else:
                 p.exif.pop("gps_label", None)
+            if not str(fields.get("gps_alt") or "").strip():
+                p.exif.pop("gps_alt", None)
 
     def on_exif_apply(self, fields: dict):
         ps = self.exif_targets()
@@ -6307,6 +6320,7 @@ class MainWindow(QMainWindow):
             label = self.current.exif.get("gps_label") or (self.current.group.location_label
                                                           if self.current.group and not self.current.exif.get("gps") else "")
             self._exif_clipboard["gps_label"] = label
+            self._exif_clipboard["gps_alt"] = self.current.exif.get("gps_alt", "") if self.current.exif.get("gps") else ""
             self.statusBar().showMessage("EXIF copied. Select frames and press Paste EXIF.")
 
     def exif_paste(self):
@@ -6335,7 +6349,7 @@ class MainWindow(QMainWindow):
         stock_id = self.exif_value(p, "film_stock_id")
         g.location = self.exif_value(p, "gps")
         g.location_label = str(p.exif.get("gps_label") or (g.location_label if not p.exif.get("gps") else ""))
-        for k in ("camera_model", "lens_model", "capture_date", "film_stock_id", "gps", "gps_label"):
+        for k in ("camera_model", "lens_model", "capture_date", "film_stock_id", "gps", "gps_label", "gps_alt"):
             p.exif.pop(k, None)                  # now the roll's, so not this frame's own
         self._set_roll_stock(g, stock_id)        # the film also decides how the roll converts
         self._refresh_group_item(g)
@@ -6349,6 +6363,152 @@ class MainWindow(QMainWindow):
             p.exif.clear()
         self.statusBar().showMessage(f"{len(ps)} frame(s) back to the roll's details.")
         self.refresh_exif()
+
+    # ----- Dates and places from a geotagging app (geotag.py) ---------------------
+    # The app (Geotagger by default) opens the roll's folder, places the frames on a map or on the
+    # GPX track recorded while shooting, and writes their GPS and date into the scans. When it
+    # closes, each frame's own date and place are read back from the scans ("Import Dates and Places").
+    def geotag_app(self) -> str:
+        """The geotagging app: the one chosen in Settings, else Geotagger where it installs itself."""
+        from . import geotag
+        chosen = pref("geotag_app")
+        return chosen if chosen and Path(chosen).exists() else geotag.find_app()
+
+    def _show_geotag_app(self):
+        from . import geotag
+        path = self.geotag_app()
+        about = ("Places a roll's frames on a map or on the GPX track you recorded while shooting; "
+                 "their dates and places then come back here. A roll's right-click menu opens it.")
+        self.geotag_label.setText(f"{geotag.app_name(path)}  ·  {about}" if path else
+                                  f"{geotag.DEFAULT_NAME} was not found. Choose it, or another app that opens a "
+                                  "folder of photos and writes GPS into them.")
+        self.geotag_label.setToolTip(path)
+
+    def choose_geotag_app(self):
+        current = self.geotag_app()
+        filt = {"win32": "Programs (*.exe)", "darwin": "Applications (*.app)"}.get(sys.platform, "")
+        path, _ = QFileDialog.getOpenFileName(self, "Choose the geotagging app",
+                                              str(Path(current).parent) if current else "", filt)
+        if path:
+            set_pref("geotag_app", path)
+            self._show_geotag_app()
+
+    def _geotag_menu(self, m: QMenu, g: Group):
+        """The two actions in a roll's right-click menu."""
+        from . import geotag
+        if self.geotag_app():
+            m.addAction(f"Geotag in {geotag.app_name(self.geotag_app())}…", lambda: self.geotag_roll(g))
+        m.addAction("Import Dates and Places", lambda: self.import_geotags(g))
+        m.addSeparator()
+
+    def _ask_tracks(self, g: Group, name: str) -> list[str] | None:
+        """GPX tracks to open with the roll ([] for none), or None when cancelled."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.NoIcon)
+        box.setText(f"Geotag {g.name} in {name}")
+        box.setInformativeText(f"{name} opens the roll's folder. Place the frames (film mode: drag them onto the "
+                               f"track), save there and close {name}: each frame's date and place then come in here.")
+        tracks = box.addButton("Choose GPX Tracks…", QMessageBox.AcceptRole)
+        plain = box.addButton("Open Without a Track", QMessageBox.ActionRole)
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is plain:
+            return []
+        if box.clickedButton() is not tracks:
+            return None
+        files, _ = QFileDialog.getOpenFileNames(self, "GPX tracks recorded while shooting", pref("gpx_folder"),
+                                                "GPX tracks (*.gpx)")
+        if files:
+            set_pref("gpx_folder", str(Path(files[0]).parent))
+        return files or None
+
+    def geotag_roll(self, g: Group | None = None, tracks: list[str] | None = None):
+        """Open the roll's folder (and GPX tracks) in the geotagging app; import when it closes."""
+        from . import geotag
+        g = g or self.group
+        if not g or not g.photos:
+            self.statusBar().showMessage("Select a roll to geotag on the left.", 5000)
+            return
+        app_ = self.geotag_app()
+        name = geotag.app_name(app_)
+        if not app_:
+            self.statusBar().showMessage(f"{name} was not found: choose it in Settings, under Dates and places.", 8000)
+            self.set_tab(3)
+            return
+        runs = self.__dict__.setdefault("_geotag_runs", {})       # roll -> the app's process
+        if g in runs:
+            self.statusBar().showMessage(f"{g.name} is open in {name} already: close it there to import.", 6000)
+            return
+        if tracks is None:
+            tracks = self._ask_tracks(g, name)
+            if tracks is None:
+                return
+        folder = geotag.scan_folder([p.path for p in g.photos])
+        try:
+            runs[g] = geotag.launch(app_, folder, tracks)
+        except OSError as e:
+            self.statusBar().showMessage(f"{name} could not be started: {e}", 8000)
+            return
+        if not hasattr(self, "_geotag_timer"):                   # a look each second, nothing waits on it
+            self._geotag_timer = QTimer(self, interval=1000)
+            self._geotag_timer.timeout.connect(self._poll_geotag)
+        self._geotag_timer.start()
+        self.statusBar().showMessage(f"{name} is open with {folder.name}. Save there and close {name}: "
+                                     "the dates and places then come in here.", 10000)
+
+    def _poll_geotag(self):
+        """Import a roll's dates and places once its geotagging app has closed."""
+        runs = self.__dict__.get("_geotag_runs", {})
+        for g, proc in list(runs.items()):
+            if proc.poll() is not None:
+                del runs[g]
+                if g in self.groups:
+                    self.import_geotags(g)
+        if not runs:
+            self._geotag_timer.stop()
+
+    def import_geotags(self, g: Group | None = None) -> dict:
+        """Each frame's date and place as the scans now say (geotag.read_frame), into the frame's
+        own EXIF fields. An import replaces what an earlier import set, never a value set here by
+        hand (Clear Selected in the Exif tab, then import, to take the scans' one)."""
+        from . import geotag
+        g = g or self.group
+        counts = {"capture_date": 0, "gps": 0, "kept": 0, "replaced": 0}
+        if not g or not g.photos:
+            self.statusBar().showMessage("Select a roll on the left to import its dates and places.", 5000)
+            return counts
+        for p in g.photos:
+            found = geotag.read_frame(p.path)
+            for key, value in (("capture_date", found.date), ("gps", found.gps)):
+                if not value:
+                    continue
+                own, imported = str(p.exif.get(key) or ""), str(p.exif.get("geotag_" + key) or "")
+                if own and own != imported and own != value:
+                    counts["kept"] += 1                          # set here by hand: yours stays
+                    continue
+                counts["replaced"] += bool(own) and own != value
+                counts[key] += 1
+                p.exif[key] = p.exif["geotag_" + key] = value  # remembered: the next import may replace it
+                if key == "gps":
+                    p.exif.pop("gps_label", None)
+                    if found.altitude is not None:
+                        p.exif["gps_alt"] = f"{found.altitude:.1f}"
+                    else:
+                        p.exif.pop("gps_alt", None)
+        n, places, dates = len(g.photos), counts["gps"], counts["capture_date"]
+        if not (places or dates or counts["kept"]):
+            msg = (f"No dates or places found in the scans of {g.name}. Place the frames in "
+                   f"{geotag.app_name(self.geotag_app())}, save there, then import again.")
+        else:
+            msg = f"{g.name}: {places} of {n} frames got a place, {dates} a date from the scans"
+            if counts["replaced"]:
+                msg += f"; {counts['replaced']} replaced an earlier import"
+            if counts["kept"]:
+                msg += (f"; {counts['kept']} value{'s' if counts['kept'] != 1 else ''} you set here kept "
+                        "(Clear Selected in the Exif tab, then import, to take the scans' one)")
+        self.statusBar().showMessage(msg + ".", 12000)
+        self.refresh_exif()
+        return counts
 
     # ----- Zoom -------------------------------------------------------------
     def _settings_key(self, p: Photo):
