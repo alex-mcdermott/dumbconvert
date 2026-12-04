@@ -785,6 +785,16 @@ def scan_details(path: Path) -> dict:
     return d
 
 
+def scan_turned(path: Path) -> bool:
+    """The scan's file says to show it turned (EXIF Orientation 3 to 8: a portrait frame turned in
+    Lightroom, say), so someone already chose which way is up. A mirror alone (2) is not a turn."""
+    try:
+        from negpy.infrastructure.loaders.helpers import read_orientation
+        return read_orientation(str(path)) >= 3
+    except Exception:
+        return False
+
+
 def source_long_edge(path: Path) -> int:
     """The scan's long edge in pixels, read from the file header (fast): where 100% zoom is."""
     try:

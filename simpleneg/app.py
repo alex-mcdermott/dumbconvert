@@ -361,6 +361,7 @@ class WorkerSignals(QObject):
     level = Signal(object, object, bool)    # (photo, angle | None | "ERROR: ...", part of the automatic conversion?)
     autocrop = Signal(object, object, object)   # (photo, key asked for, (rect, key) | None | "ERROR: ...")
     note = Signal(object, object)           # (photo, a warning about the scan itself, or "")
+    turns = Signal(object, object)          # (group, [(photo, quarter turns, mirrored)] or "ERROR: ...")
 
 
 class Job(QRunnable):
@@ -3227,6 +3228,107 @@ class ContactSheetDialog(QDialog):
         return opts, self.dest.text().strip(), self.reveal.isChecked()
 
 
+def turn_rect(r: tuple | None, quarter_turns: int) -> tuple | None:
+    """Where a rectangle (x0, y0, x1, y1, 0..1 of the picture as shown) lands when the picture turns
+    this many quarter turns counter-clockwise."""
+    for _ in range(quarter_turns % 4 if r is not None else 0):
+        x0, y0, x1, y1 = r
+        r = (y0, 1 - x1, y1, 1 - x0)
+    return r
+
+
+class SuggestTurnsDialog(QDialog):
+    """Suggest Turns: the frames of a roll that look sideways or upside down, each shown turned the way
+    suggested. Nothing turns until "Turn N Frames", and then only the ticked frames."""
+
+    TURNS = {1: "↺ Left", 3: "↻ Right", 2: "180°"}     # quarter turns counter-clockwise -> its name
+    TILE = 168                                          # the pictures fit in a square this size
+
+    def __init__(self, parent, roll: str, found: list):
+        """`found`: (photo, frame number, quarter turns counter-clockwise of the picture as shown)."""
+        from PySide6.QtWidgets import QGridLayout
+        super().__init__(parent)
+        self.setWindowTitle("Suggest Turns")
+        self.rows: list = []                            # (photo, tick box, turn box)
+        n = len(found)
+        lay = QVBoxLayout(self)
+        title = QLabel(f"{n} frame{'s' if n != 1 else ''} of {roll} look{'s' if n == 1 else ''} sideways or upside down."
+                       if found else f"No turns to suggest for {roll}.")
+        lay.addWidget(title)
+        hint = QLabel("Each is shown turned the suggested way. Untick a frame that was right as it was, or "
+                      "choose another turn. The suggestions come from clear sky along one side of the "
+                      "picture, so frames without it are not on the list: turn those yourself."
+                      if found else
+                      "A frame gets a suggestion when it has clear sky along one side and none along the "
+                      "other. Frames already turned (by you, or in the scan's file) are left as they are. "
+                      "Turn the others yourself with Rotate left / right.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        if found:
+            tiles = QWidget()
+            grid = QGridLayout(tiles)
+            grid.setSpacing(14)
+            cols = min(4, n)
+            for i, (p, number, k) in enumerate(found):
+                picture = QLabel()
+                picture.setFixedSize(self.TILE, self.TILE)
+                picture.setAlignment(Qt.AlignCenter)
+                tick = QCheckBox(f"Frame {number}")
+                tick.setChecked(True)
+                tick.setToolTip(p.path.name)
+                turn = exif_panel.ChevronCombo()
+                for quarter, label in self.TURNS.items():
+                    turn.addItem(label, quarter)
+                turn.setCurrentIndex(turn.findData(k))
+                turn.currentIndexChanged.connect(lambda _i, p=p, picture=picture, turn=turn: self._show(p, picture, turn))
+                tick.toggled.connect(self._count)
+                self._show(p, picture, turn)
+                cell = QVBoxLayout()
+                cell.addWidget(picture)
+                row = QHBoxLayout()
+                row.addWidget(tick, 1)
+                row.addWidget(turn)
+                cell.addLayout(row)
+                grid.addLayout(cell, i // cols, i % cols)
+                self.rows.append((p, tick, turn))
+            scroll = QScrollArea()
+            scroll.setWidget(tiles)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setMinimumWidth(tiles.sizeHint().width() + 24)
+            scroll.setMinimumHeight(min(tiles.sizeHint().height(), 2 * (self.TILE + 60)) + 4)
+            lay.addWidget(scroll, 1)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        if found:
+            buttons.addWidget(button("Cancel", self.reject))
+            self.go = button("", self.accept)
+            self.go.setObjectName("primary")
+            self.go.setDefault(True)
+            buttons.addWidget(self.go)
+            self._count()
+        else:
+            ok = button("OK", self.reject)
+            ok.setDefault(True)
+            buttons.addWidget(ok)
+        lay.addLayout(buttons)
+
+    def _show(self, p, picture: QLabel, turn: QComboBox):
+        """The frame's thumbnail, turned the way chosen."""
+        pix = to_pixmap(np.rot90(p.thumb, turn.currentData()))
+        picture.setPixmap(pix.scaled(self.TILE, self.TILE, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def _count(self):
+        n = sum(tick.isChecked() for _, tick, _ in self.rows)
+        self.go.setText(f"Turn {n} Frame{'s' if n != 1 else ''}")
+        self.go.setEnabled(n > 0)
+
+    def turns(self) -> dict:
+        """The ticked frames: photo -> quarter turns counter-clockwise of the picture as shown."""
+        return {p: turn.currentData() for p, tick, turn in self.rows if tick.isChecked()}
+
+
 class MainWindow(QMainWindow):
     TOOLTIPS = {
         "highlight_tone": "The bright parts: left brings back detail in skies and skin, right brightens them",
@@ -3300,6 +3402,8 @@ class MainWindow(QMainWindow):
         self.signals.exported.connect(self.on_exported)
         self.signals.sheet.connect(self.on_sheet)
         self.signals.sheet_progress.connect(self.on_sheet_progress)
+        self.signals.turns.connect(self.on_turns)
+        self._suggesting: set = set()                 # rolls whose frames are being looked at by Suggest Turns
         self.signals.roll.connect(self.on_roll_analyzed)
         self.signals.roll_progress.connect(self.on_roll_progress)
         self.roll_progress = RollProgress()
@@ -3427,6 +3531,7 @@ class MainWindow(QMainWindow):
             "rotate_left": (lambda: self.rotate(+1), None),
             "rotate_right": (lambda: self.rotate(-1), None),
             "mirror": (self.mirror, None),
+            "suggest_turns": (self.suggest_turns, None),
             "tilt_left": (lambda: self.nudge_straighten(+0.1), lambda: self.nudge_straighten(+1.0)),
             "tilt_right": (lambda: self.nudge_straighten(-0.1), lambda: self.nudge_straighten(-1.0)),
             "auto_straighten": (self.auto_straighten, None),
@@ -4780,6 +4885,7 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         if g.kind == "roll":
             m.addAction("Contact Sheet…", lambda: self.open_contact_sheet(g))
+            m.addAction("Suggest Turns…", lambda: self.suggest_turns(g))
             m.addSeparator()
         m.addAction("Remove Roll from List…" if g.kind == "roll" else "Remove All Single Frames from List…",
                     lambda: self.confirm_remove_group(g))
@@ -7285,6 +7391,91 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Contact sheet of {g.name}: {n} sheet{'s' if n > 1 else ''} → {result[0].parent}")
         if reveal:
             show_in_file_manager(str(result[0] if n == 1 else result[0].parent))
+
+    # ----- Suggest Turns (per roll) ----------------------------------------
+    def suggest_turns(self, g: Group | None = None):
+        """Look for frames of the roll that are sideways or upside down, then ask which to turn.
+        Nothing turns by itself: a wrong guess is easy to skip, a wrong turn would have to be found.
+        From the roll's right-click menu or a key."""
+        g = g or self.group
+        if not g or g not in self.groups or g in self._suggesting:
+            return
+        self._suggesting.add(g)
+        self._commit_history()
+        if self._stale_thumb in g.photos:              # an edit of this frame not on the filmstrip yet
+            self.render_thumb(self._stale_thumb)
+        self._flush_thumbs()
+        self._look_for_turns(g)
+
+    def _look_for_turns(self, g: Group):
+        if g not in self.groups:
+            self._suggesting.discard(g)
+            return
+        # what is looked at is the filmstrip's thumbnail: wait until it shows the frame as it is now
+        if any(p in self._thumb_busy or p in self._dirty_thumbs or not (p.ok or p.failed) for p in g.photos):
+            self.statusBar().showMessage(f"Suggest Turns: waiting for the thumbnails of {g.name}…")
+            QTimer.singleShot(250, lambda: self._look_for_turns(g))
+            return
+        # frames already turned (by hand, or in the scan's own file) were decided by someone: left alone
+        frames = [(p, p.thumb, p.settings.mirror) for p in g.photos
+                  if p.ok and p.thumb is not None and p.settings.rotation % 4 == 0]
+        self.statusBar().showMessage(f"Suggest Turns: looking at {len(frames)} frames of {g.name}…")
+
+        def look():
+            from . import upright
+            found = []
+            for p, thumb, mirrored in frames:
+                guess = None if engine.scan_turned(p.path) else upright.suggest_turn(thumb)
+                if guess:
+                    found.append((p, guess[0], mirrored))
+            return found
+        self.pool.start(Job(look, lambda r: self.signals.turns.emit(g, r)))
+
+    def on_turns(self, g: Group, result):
+        self._suggesting.discard(g)
+        self.statusBar().showMessage("")
+        if g not in self.groups:
+            return
+        if isinstance(result, str):                   # "ERROR: ..."
+            self.statusBar().showMessage(f"Suggest Turns: {result[7:]}", 8000)
+            return
+        # a frame turned, flipped or removed meanwhile: its suggestion was for the picture before
+        found = [(p, g.photos.index(p) + 1, k) for p, k, mirrored in result
+                 if p in g.photos and p.settings.rotation % 4 == 0 and p.settings.mirror == mirrored]
+        dlg = SuggestTurnsDialog(self, g.name, found)
+        dlg.accepted.connect(lambda: self.apply_turns(dlg.turns()))
+        self._turns_dialog = dlg
+        dlg.open()
+
+    def apply_turns(self, turns: dict):
+        """Turn these frames (photo -> quarter turns counter-clockwise of the picture as shown), as
+        one undo step for them all, like Rotate on a selection."""
+        turns = {p: k % 4 for p, k in turns.items() if k % 4}
+        if not turns:
+            return
+        if self.preview.crop_mode and self.current in turns:
+            self.toggle_crop(apply=False)
+        if self.current and self._history_timer.isActive():
+            self._history_timer.stop()
+            self._commit_history()
+        before, steps = self._seq_now, {}
+        for p, k in turns.items():
+            st = p.settings
+            # Rotate turns the scan before Mirror flips it: a mirrored frame's scan turns the other way
+            st.rotation = (st.rotation + (-k if st.mirror else k)) % 4
+            st.crop, st.analysis_rect, st.auto_rect = (turn_rect(r, k) for r in (st.crop, st.analysis_rect, st.auto_rect))
+            self._step(p)
+            steps[p] = p.hindex
+            self.render_thumb(p)
+        self._record_batch(steps, before)
+        if self.current in turns:
+            self.preview.reset_zoom()
+            self._sync_base = self.current.settings.copy()
+            self.load_controls(self.current.settings)
+            self.request_preview()
+        self._update_saved_mark()
+        n = len(turns)
+        self.statusBar().showMessage(f"Turned {n} frame{'s' if n != 1 else ''}. Undo turns {'them' if n != 1 else 'it'} back.", 6000)
 
 
 # The look: a grey window with black, borderless sections; a deep purple for anything chosen.

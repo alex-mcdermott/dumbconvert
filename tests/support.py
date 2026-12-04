@@ -79,9 +79,21 @@ def scene(h: int, w: int) -> np.ndarray:
     return np.clip(img, 0.02, 1.0)
 
 
+
+def landscape(h: int, w: int, sky: float = 0.4) -> np.ndarray:
+    """A positive picture with a clear sky along the top (`sky` of its height, blue, lighter toward the
+    horizon) over textured ground (clumps of earth and grass): which way is up shows in the picture."""
+    g = int(h * sky)
+    img = np.empty((h, w, 3))
+    img[:g] = np.array([0.30, 0.45, 0.80]) * (0.9 + 0.2 * np.linspace(0, 1, g))[:, None, None]
+    clumps = np.random.default_rng(3).random(((h - g) // 16 + 1, w // 16 + 1, 1)).repeat(16, 0).repeat(16, 1)
+    img[g:] = np.array([0.30, 0.28, 0.12]) * (0.4 + 1.2 * clumps[:h - g, :w])
+    return img
+
+
 def negative(path: Path, size=(1200, 1800), portrait=False, exposure=1.0, dust=True, border=True,
-             flat=1.0, bw=False) -> Path:
-    """Write a 16-bit TIFF negative of `scene` and return its path.
+             flat=1.0, bw=False, picture=None) -> Path:
+    """Write a 16-bit TIFF negative of `scene` (or of `picture(h, w)`, a positive 0..1) and return its path.
     `flat` below 1 squeezes the scene's tones toward a mid grey, like fog or an overcast day.
     `bw`: a B&W negative, a grey film base (base plus fog) instead of the orange mask."""
     base, gamma = (_BW_BASE, _BW_GAMMA) if bw else (_BASE, _GAMMA)
@@ -92,7 +104,7 @@ def negative(path: Path, size=(1200, 1800), portrait=False, exposure=1.0, dust=T
     film[:] = base
     m = (int(h * 0.08), int(w * 0.07)) if border else (0, 0)          # film border around the picture
     ih, iw = h - 2 * m[0], w - 2 * m[1]
-    pic = scene(ih, iw)
+    pic = (picture or scene)(ih, iw)
     pic = 0.35 * (pic / 0.35) ** flat * exposure
     if bw:
         pic = pic.mean(-1, keepdims=True)
