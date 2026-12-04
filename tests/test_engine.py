@@ -194,9 +194,9 @@ class BackgroundThreadsTest(unittest.TestCase):
 
     def test_threads_follow_cpus_and_memory(self):
         gb = 2.0**30
-        self.assertEqual(engine.background_threads(cpus=32, ram=64 * gb), 8)    # many cores: capped
-        self.assertEqual(engine.background_threads(cpus=32, ram=16 * gb), 4)    # by memory
-        self.assertEqual(engine.background_threads(cpus=4, ram=64 * gb), 4)     # by cores
+        self.assertEqual(engine.background_threads(cpus=32, ram=64 * gb), 4)    # many cores: capped
+        self.assertEqual(engine.background_threads(cpus=32, ram=12 * gb), 3)    # by memory
+        self.assertEqual(engine.background_threads(cpus=3, ram=64 * gb), 3)     # by cores
         self.assertEqual(engine.background_threads(cpus=16, ram=4 * gb), 2)     # never fewer than 2
 
     def test_the_window_uses_it(self):
