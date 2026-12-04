@@ -101,6 +101,7 @@ class Group:
     location: str = ""        # GPS coordinates "lat, lon" for the whole roll
     location_label: str = ""  # the place picked in the search, shown instead of the numbers
     push_pull: int = 0        # stops: -3 .. +3
+    flat_field: str | None = None   # lens correction: its flat-field photo ("" none; None: the default for new rolls)
     analyzed: bool = False
     analyzing: bool = False
     progress: float = 0.0     # 0 .. 1 while analysing
@@ -620,7 +621,7 @@ def button(text: str, slot=None, name: str = "") -> QPushButton:
 
 # Preferences: the few choices that outlive a session (the Settings tab). Stored by macOS in
 # ~/Library/Preferences, next to the key bindings and the camera / lens presets.
-PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple"}
+PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "lens_corrections": "", "light": "white", "export": "", "sheet": "", "accent": "purple"}
 
 
 def pref(key: str):
@@ -3256,7 +3257,7 @@ class MainWindow(QMainWindow):
         self.group: Group | None = None          # the group shown in the thumbnail grid
         self.photos: list[Photo] = []            # = self.group.photos (the grid's rows)
         self.current: Photo | None = None
-        # Vignetting fix: one setting for every image (it comes from the scanning setup)
+        # Vignetting fix: the lens correction (flat-field photo) new rolls get; each roll keeps its own
         self.flat_field: str | None = None
 
         # Thumbnails + exports: several threads. Preview: exactly one thread, so
@@ -4187,6 +4188,15 @@ class MainWindow(QMainWindow):
             lay.addWidget(w)
         for w in (self.camera_edit, self.lens_edit, self.place_edit):
             w.returnPressed.connect(self.escape)     # Return: done typing, keys drive the scanner again
+        self.roll_flat_box = exif_panel.ChevronCombo()   # this roll's flat field (lens setup)
+        self.roll_flat_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.roll_flat_box.setMinimumContentsLength(6)
+        self.roll_flat_box.setMinimumWidth(0)
+        self.roll_flat_box.setToolTip("The flat field that evens out this roll's light and dark corners: "
+                                      "the one shot with the lens setup it was scanned with (Settings)")
+        self.roll_flat_box.activated.connect(
+            lambda _i: self.group and self.set_roll_flat(self.group, self.roll_flat_box.currentData()))
+        lay.addWidget(self.roll_flat_box)
         p.setVisible(False)
         return p
 
@@ -4244,12 +4254,25 @@ class MainWindow(QMainWindow):
 
         # Scanning setup
         lay = section("Scanning setup")
-        flat_btn = button("Choose Photo…", self.choose_flat)
+        # Lens corrections: flat-field photos by name, one per lens setup; each roll picks its own
+        self.flat_box = exif_panel.ChevronCombo()     # the one new rolls get
+        self.flat_box.setFixedWidth(190)
+        self.flat_box.activated.connect(lambda _i: self.set_flat(self.flat_box.currentData() or None))
+        self.flat_box.setToolTip("The lens correction new rolls get")
+        flat_btn = button("Add Photo…", self.choose_flat)
         flat_btn.setToolTip("A photo of your bare light panel, shot with the same lens and aperture as the scans")
+        self.flat_rename = button("Rename…", self.ask_rename_flat)
         self.flat_clear = button("Remove", self.clear_flat)
-        self.flat_clear.setVisible(False)
-        self._flat_about = "Evens out the light and removes dark corners on every scan."
-        self.flat_label = row(lay, "Flat field", self._flat_about, flat_btn, self.flat_clear)
+        self.flat_clear.setToolTip("Take the chosen photo off the list (rolls that use it keep it)")
+        self._flat_about = ("Flat fields: photos of your bare light panel, one per lens setup. They even out the light "
+                            "and remove dark corners. Each roll picks one in its details; new rolls get this one.")
+        self.flat_label = row(lay, "Lens correction", self._flat_about, self.flat_box)
+        flat_buttons = QHBoxLayout()
+        flat_buttons.setSpacing(6)
+        flat_buttons.addStretch(1)
+        for b in (flat_btn, self.flat_rename, self.flat_clear):
+            flat_buttons.addWidget(b)
+        lay.addLayout(flat_buttons)
         self.light_tabs = SlideTabs(["White", "RGB"])
         self.light_tabs.setFixedWidth(150)
         self.light_tabs.select(1 if pref("light") == "rgb" else 0, animate=False)
@@ -4342,28 +4365,118 @@ class MainWindow(QMainWindow):
         scroll.setWidget(holder)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
+        import json
+        try:                                          # the lens corrections: [name, flat-field path]
+            self.flat_library = [[str(n), str(p)] for n, p in json.loads(pref("lens_corrections") or "[]")]
+        except (ValueError, TypeError):
+            self.flat_library = []
         saved = pref("flat_field")                    # the flat field of last time, if the photo is still there
+        if saved and saved not in (p for _n, p in self.flat_library):
+            self.flat_library.append([self._flat_name(saved), saved])   # from before there was a list
+            self._save_flat_library()
         if saved and Path(saved).exists():
             self.flat_field = saved
-            self.flat_label.setText(f"{Path(saved).name}  ·  {self._flat_about}")
-            self.flat_clear.setVisible(True)
+        self._refresh_flat_boxes()
         return scroll
+
+    # ----- Lens corrections (flat fields), chosen per roll ------------------------------------
+    def _flat_name(self, path: str) -> str:
+        """A new entry's name: the photo's file name, numbered if the list has it already."""
+        names = {n for n, _p in getattr(self, "flat_library", [])}
+        name, n = Path(path).stem, 2
+        while name in names:
+            name, n = f"{Path(path).stem} {n}", n + 1
+        return name
+
+    def _save_flat_library(self):
+        import json
+        set_pref("lens_corrections", json.dumps(self.flat_library))
+
+    def flat_label_for(self, path: str | None) -> str:
+        """What a lens correction is called: its name in the list, else its file name."""
+        if not path:
+            return "none"
+        return next((n for n, p in self.flat_library if p == path), Path(path).name)
+
+    def _fill_flat_box(self, box: QComboBox, current: str | None, prefix: str = ""):
+        """No lens correction, then every one in the list (and the current one, if it left the list)."""
+        box.blockSignals(True)
+        box.clear()
+        box.addItem("No lens correction", "")
+        paths = [p for _n, p in self.flat_library]
+        for name, path in self.flat_library + ([[Path(current).name, current]] if current and current not in paths else []):
+            box.addItem(prefix + name + ("" if Path(path).exists() else " (photo missing)"), path)
+            box.setItemData(box.count() - 1, path, Qt.ToolTipRole)
+        box.setCurrentIndex(max(box.findData(current or ""), 0))
+        box.blockSignals(False)
+
+    def _refresh_flat_boxes(self):
+        self._fill_flat_box(self.flat_box, self.flat_field)
+        has = bool(self.flat_box.currentData())
+        self.flat_rename.setEnabled(has)
+        self.flat_clear.setEnabled(has)
+        if self.group is not None and self.group.kind == "roll" and hasattr(self, "roll_flat_box"):
+            self._fill_flat_box(self.roll_flat_box, self.group.flat_field, "Lens correction: ")
 
     def choose_flat(self):
         exts = " ".join(f"*{x}" for x in sorted(engine.IMAGE_EXTENSIONS))
         path, _ = QFileDialog.getOpenFileName(self, "Flat field photo (bare light panel)", "", f"Images ({exts})")
         if path:
-            self.set_flat(path)
+            self.add_flat(path)
+
+    def add_flat(self, path: str, name: str = ""):
+        """A flat-field photo joins the list and becomes the one new rolls get."""
+        if path not in (p for _n, p in self.flat_library):
+            self.flat_library.append([name or self._flat_name(path), path])
+            self._save_flat_library()
+        self.set_flat(path)
+        self.statusBar().showMessage(f"Lens correction {self.flat_label_for(path)} added: new rolls get it. "
+                                     "Rolls open now: choose it in their details.", 6000)
 
     def set_flat(self, path: str | None):
+        """The lens correction new rolls get (rolls open now keep theirs)."""
         self.flat_field = path
         set_pref("flat_field", path or "")
-        self.flat_label.setText(f"{Path(path).name}  ·  {self._flat_about}" if path else self._flat_about)
-        self.flat_clear.setVisible(bool(path))
-        self._apply_lens_to_all()
+        self._refresh_flat_boxes()
+
+    def ask_rename_flat(self):
+        from PySide6.QtWidgets import QInputDialog
+        path = self.flat_box.currentData()
+        if path:
+            name, ok = QInputDialog.getText(self, "Rename Lens Correction", "Name:", text=self.flat_label_for(path))
+            if ok and name.strip():
+                self.rename_flat(path, name.strip())
+
+    def rename_flat(self, path: str, name: str):
+        for entry in self.flat_library:
+            if entry[1] == path:
+                entry[0] = name
+        self._save_flat_library()
+        self._refresh_flat_boxes()
 
     def clear_flat(self):
+        """Take the chosen lens correction off the list. Rolls that use it keep it (their file name
+        shows in their details); new rolls get none."""
+        path = self.flat_box.currentData()
+        self.flat_library = [e for e in self.flat_library if e[1] != path]
+        self._save_flat_library()
         self.set_flat(None)
+
+    def set_roll_flat(self, g: "Group", path: str | None):
+        """A roll's lens correction: only its frames render again, and only it is measured again."""
+        path = path or ""
+        if path == (g.flat_field or ""):
+            return
+        g.flat_field = path
+        for ph in g.photos:
+            ph.settings.flat_field = path or None
+            self.render_thumb(ph)
+        if self.current in g.photos:
+            self.request_preview()
+        if g is self.group:
+            self._refresh_flat_boxes()
+        self.analyze_roll(g)           # corners measured differently: the roll measures again
+        self.statusBar().showMessage(f"Lens correction for {g.name}: {self.flat_label_for(path)}", 4000)
 
     def set_light(self, light: str):
         """White or RGB light (Settings): every frame converts for it, and the rolls measure again."""
@@ -4376,14 +4489,6 @@ class MainWindow(QMainWindow):
         self._reanalyze_timer.start()           # the colour separation changed: rolls measure again
         self.request_preview()
         self.statusBar().showMessage(f"Converting for {'RGB' if light == 'rgb' else 'white'} light", 4000)
-
-    def _apply_lens_to_all(self):
-        for ph in self.all_photos():
-            ph.settings.flat_field = self.flat_field
-        self._thumb_timer.start()      # refresh thumbnails once the clicking stops
-        self._reanalyze_timer.start()  # corners measured differently: rolls measure again
-        what = Path(self.flat_field).name if self.flat_field else "off"
-        self.statusBar().showMessage(f"Flat field for all images: {what}")
 
     def _refresh_all_thumbs(self):
         for ph in self.all_photos():
@@ -4690,6 +4795,8 @@ class MainWindow(QMainWindow):
 
     def _add_group(self, g: Group, imgs: list[Path]):
         self.groups.append(g)
+        if g.flat_field is None:                 # a new roll: the lens correction chosen in Settings
+            g.flat_field = self.flat_field or ""
         g.card = RollCard(g.kind == "roll", self.cards)
         g.card.clicked.connect(lambda g=g: self.show_group(g) if g is not self.group else None)
         g.card.toggled.connect(lambda on, g=g: self._toggle_details(g, on))
@@ -4709,7 +4816,7 @@ class MainWindow(QMainWindow):
 
     def _add_photo(self, g: Group, f: Path):
         photo = Photo(path=f, group=g)
-        photo.settings.flat_field = self.flat_field
+        photo.settings.flat_field = g.flat_field or None
         photo.settings.light = pref("light")
         photo.settings.auto_crop = pref("auto_crop_new")
         engine.settings_for_stock(photo.settings, g.stock)
@@ -4781,6 +4888,14 @@ class MainWindow(QMainWindow):
         if g.kind == "roll":
             m.addAction("Contact Sheet…", lambda: self.open_contact_sheet(g))
             m.addSeparator()
+        lens = m.addMenu("Lens Correction")
+        own = g.flat_field or ""
+        left = [[Path(own).name, own]] if own and own not in (p for _n, p in self.flat_library) else []
+        for name, path in [["None", ""]] + self.flat_library + left:
+            a = lens.addAction(name, lambda path=path: self.set_roll_flat(g, path))
+            a.setCheckable(True)
+            a.setChecked(path == own)
+        m.addSeparator()
         m.addAction("Remove Roll from List…" if g.kind == "roll" else "Remove All Single Frames from List…",
                     lambda: self.confirm_remove_group(g))
         m.exec(pos)
@@ -4891,6 +5006,7 @@ class MainWindow(QMainWindow):
         return {"pid": os.getpid(), "groups": [
             {"kind": g.kind, "name": g.name, "stock_id": g.stock_id, "no_stock": g.no_stock, "camera": g.camera, "lens": g.lens, "date": g.date,
              "location": g.location, "location_label": g.location_label, "push_pull": g.push_pull,
+             "flat_field": g.flat_field or "",   # the photo's path, so the roll keeps it if the list changes
              "photos": [{"path": str(ph.path), "settings": asdict(ph.settings), "exif": ph.exif} for ph in g.photos]}
             for g in self.groups]}
 
@@ -5035,6 +5151,8 @@ class MainWindow(QMainWindow):
             g = Group(kind=gd.get("kind", "frames"), name=gd.get("name", "Roll"))
             for k in ("stock_id", "no_stock", "camera", "lens", "date", "location", "location_label", "push_pull"):
                 setattr(g, k, gd.get(k, getattr(g, k)))
+            if isinstance(gd.get("flat_field"), str):   # older sessions have none: the roll gets the default
+                g.flat_field = gd["flat_field"]
             self._add_group(g, [])
             for e in entries:
                 photo = Photo(path=Path(e["path"]), group=g)
@@ -5042,7 +5160,7 @@ class MainWindow(QMainWindow):
                     photo.settings = engine.Settings(**{k: tuples(v) for k, v in e.get("settings", {}).items() if k in fields_})
                 except TypeError:
                     pass
-                photo.settings.flat_field = self.flat_field
+                photo.settings.flat_field = g.flat_field or None
                 photo.settings.light = pref("light")       # the setup of now, not of last time
                 photo.exif = dict(e.get("exif") or {})
                 auto = engine.Settings()                         # undo still leads back to the automatic conversion
@@ -5172,6 +5290,7 @@ class MainWindow(QMainWindow):
         self.date_edit.set_iso(g.date)
         self.place_edit.setText(g.location_label or g.location)
         self.push_box.setCurrentIndex(max(self.push_box.findData(g.push_pull), 0))
+        self._fill_flat_box(self.roll_flat_box, g.flat_field, "Lens correction: ")
         self._update_roll_status(g)
 
     def _update_roll_status(self, g: Group):

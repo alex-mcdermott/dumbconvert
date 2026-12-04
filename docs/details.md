@@ -112,7 +112,8 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
 - **Straighten**: ±15° slider, or **Auto**, which levels the picture using the film frame's edges.
   The empty corners are cropped away.
 - **Roll details**: film stock, camera, lens, date shot (2024 / 2024-06 / 2024-06-21), location
-  and push/pull, all written into exported files.
+  and push/pull, all written into exported files. Below them, the roll's **lens correction**: none, or
+  one of the flat fields listed in Settings (new rolls get the one chosen there).
 
 ## Export formats
 
@@ -161,7 +162,7 @@ does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-
 | Crop: Edit / Auto | Manual crop rect / Auto Crop. Auto also levels a tilted scan (NegPy's frame-edge measure), unless you straightened it yourself |
 | Auto WB | DumbConvert's own: makes the least colourful pixels neutral by setting C/M/Y |
 | Refine ▸ Re-measure Inside Crop | Measures the film again inside the crop (`analysis_rect`), then Auto WB |
-| Settings (gear tab) ▸ Flat field | Flat field gain map from a photo of the bare light panel (NegPy's `compute_gain`), all images: fixes uneven light and vignetting |
+| Settings (gear tab) ▸ Lens correction | Flat field gain map from a photo of the bare light panel (NegPy's `compute_gain`): fixes uneven light and vignetting. A list of them by name (**Add Photo…**, **Rename…**, **Remove**), one per lens setup (35mm or 120, lens, height, aperture); the one chosen is for new rolls. Each roll picks its own in its details (or right-click the roll ▸ Lens Correction); changing it renders and measures only that roll again. A saved session keeps each roll's photo by its path, so it survives the list changing. The gain is computed in sensor layout (the photo's EXIF orientation not applied) and NegPy turns it like each scan's orientation, so scans flipped for the emulsion side or turned to portrait by their EXIF tag line up too. The map is stretched to each scan's size: a flat from the same camera lines up within a few pixels (a pixel-shift DNG and a RAF of the same sensor); one of another shape would be stretched, so shoot it with the camera that scans |
 | Refine ▸ Light: Exposure, Highlights, Shadows, Whites, Blacks | Lightroom-like tone controls on the finished positive (`exposure_ev`, `tone_*`, Lab stage) |
 | Refine ▸ Color: Temp / Tint | White balance on the positive, like a raw converter's (`wb_temp` / `wb_tint`); the dropper sets them from a spot that should be grey |
 | Refine ▸ Color: Mixer | Hue, saturation and luminance per colour band, in Oklab (`hsl_*`); the dropper picks the band from the photo |
