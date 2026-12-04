@@ -1516,6 +1516,9 @@ _MONTHS.update({k[:3]: v for k, v in list(_MONTHS.items())})
 def normalize_date(text: str) -> str | None:
     """A date typed any common way -> "YYYY-MM-DD" (or "YYYY-MM", "YYYY", plus " HH:MM" if given).
 
+    A time keeps its seconds and its offset from UTC when it has them ("2024-06-21 14:32:05+02:00",
+    as a geotagging app writes it): the export then has DateTimeOriginal and OffsetTimeOriginal.
+
     "" stays "" (no date); None means it was not understood. NegPy writes the result as
     EXIF DateTimeOriginal, the date Photos and Lightroom show as "taken". Numbers with the
     year last are read day first (21/06/2024), unless the first number cannot be a day's month
@@ -1527,9 +1530,13 @@ def normalize_date(text: str) -> str | None:
     if not t:
         return ""
     hm = ""
-    m = re.search(r"(?:\s|t|,)\s*(\d{1,2})[:.h](\d{2})(?::\d{2})?\s*$", t)      # a time at the end
-    if m and int(m.group(1)) < 24 and int(m.group(2)) < 60:
-        hm, t = f" {int(m.group(1)):02d}:{m.group(2)}", t[:m.start()].strip(" ,")
+    m = re.search(r"(?:\s|t|,)\s*(\d{1,2})[:.h](\d{2})(?::(\d{2}))?\s*(z|[+-]\d{2}:?\d{2})?\s*$", t)  # a time at the end
+    if m and int(m.group(1)) < 24 and int(m.group(2)) < 60 and int(m.group(3) or 0) < 60:
+        hm = f" {int(m.group(1)):02d}:{m.group(2)}" + (f":{m.group(3)}" if m.group(3) else "")
+        tz = m.group(4) or ""
+        if tz:                                          # +0200 / +02:00 / z -> "+02:00"
+            tz = "+00:00" if tz == "z" else f"{tz[:3]}:{tz[-2:]}"
+        hm, t = hm + tz, t[:m.start()].strip(" ,")
 
     def year4(y: str) -> int:
         y = int(y)
@@ -1596,6 +1603,14 @@ def parse_gps(text: str) -> tuple[float, float] | None:
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         return None
     return lat, lon
+
+
+def _altitude(text: str) -> float | None:
+    """Metres above sea level ("" when not known)."""
+    try:
+        return float(text) if text else None
+    except ValueError:
+        return None
 
 
 # Film metadata, written the way Negative Lab Pro's Lightroom exports carry it: the film camera's
@@ -1789,6 +1804,7 @@ def metadata_from_exif(f: dict, roll_name: str = "", frame: int | None = None, p
               location_country_code=text("location_code"),
               gps_latitude=(parse_gps(text("gps")) or (None, None))[0],
               gps_longitude=(parse_gps(text("gps")) or (None, None))[1],
+              gps_altitude=_altitude(text("gps_alt")) if parse_gps(text("gps")) else None,
               push_pull=push, capture_roll=roll_name, capture_frame=frame, developer=text("developer"),
               scanning=value("scanner"), notes=text("notes"), artist=text("artist"), copyright=text("copyright"),
               rating=int(rating) if rating.isdigit() else None)

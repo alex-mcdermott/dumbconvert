@@ -81,7 +81,8 @@ def build_xmp_xml(payload: MetadataPayload, *, standalone: bool = True) -> str:
     if payload.capture_date is not None:
         # photoshop:DateCreated keeps the truncated form; the precision word says whether
         # "1998" meant a year or the first of January.
-        _sub(desc, "photoshop", "DateCreated", payload.capture_date.xmp_text())
+        # XMP dates put a "T" between the day and the time (ISO 8601).
+        _sub(desc, "photoshop", "DateCreated", payload.capture_date.xmp_text().replace(" ", "T"))
         _sub(desc, "negpy", "CaptureDatePrecision", payload.capture_date.precision)
     if payload.iso is not None:
         _sub(desc, "negpy", "CaptureFilmISO", str(payload.iso))
@@ -120,6 +121,12 @@ def build_xmp_xml(payload: MetadataPayload, *, standalone: bool = True) -> str:
         _sub(desc, "exif", "GPSLatitude", lat)
         _sub(desc, "exif", "GPSLongitude", lon)
         _sub(desc, "exif", "GPSMapDatum", "WGS-84")
+        if payload.gps_altitude is not None:
+            _sub(desc, "exif", "GPSAltitude", _to_rational(abs(payload.gps_altitude)))
+            _sub(desc, "exif", "GPSAltitudeRef", "0" if payload.gps_altitude >= 0 else "1")
+        utc = payload.capture_date.utc() if payload.capture_date is not None else None
+        if utc is not None:
+            _sub(desc, "exif", "GPSTimeStamp", utc.strftime("%Y-%m-%dT%H:%M:%SZ"))
     if payload.scan_method:
         _sub(desc, "negpy", "ScanMethod", payload.scan_method)
     if payload.capture_roll:

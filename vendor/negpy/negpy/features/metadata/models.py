@@ -154,6 +154,7 @@ class MetadataConfig:
     # Capture place: WGS-84 position and the place names for it.
     gps_latitude: Optional[float] = None
     gps_longitude: Optional[float] = None
+    gps_altitude: Optional[float] = None  # metres above sea level (negative: below)
     location_city: str = ""
     location_state: str = ""
     location_country: str = ""

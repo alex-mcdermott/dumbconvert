@@ -94,6 +94,8 @@ ACTIONS = [
     Action("redo", "Redo", "Redo", "other", repeat=True),
     Action("export", "Export…", "Export", "other"),
     Action("contact_sheet", "Contact sheet of this roll…", "Sheet", "other"),
+    Action("geotag", "Geotag this roll in the geotagging app (Geotagger)…", "Geotag", "other"),
+    Action("geotag_import", "Import dates and places from the roll's scans", "Places", "other"),
     Action("keys", "Open the Keys tab", "Keys", "other"),
 ]
 ACTION_BY_ID = {a.id: a for a in ACTIONS}

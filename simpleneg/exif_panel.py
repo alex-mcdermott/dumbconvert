@@ -7,7 +7,8 @@ How it fits together:
     (engine.exif_auto: the make in "Konica Hexar RF", the focal length in a lens name...). MainWindow (app.py) resolves that and calls
     ExifPanel.show_values(); the panel displays, and reports edits through signals.
   * The field widgets are reused by the roll details:
-      DateField      a date picker with a calendar (no invalid dates possible)
+      DateField      a date picker with a calendar (no invalid dates possible); a time of day is
+                     shown, and can be changed, when the value has one (from a geotagging app)
       LocationField  type a place, pick it from the list: its GPS coordinates are attached
       PresetField    camera / lens with presets (suggestions while typing, ▾ menu)
   * flash() briefly lights a field up after its value was saved.
@@ -17,8 +18,8 @@ import json
 import urllib.parse
 import urllib.request
 
-from PySide6.QtCore import (QDate, QEvent, QObject, QPoint, QPointF, QRunnable, QSettings, QStringListModel,
-                            Qt, QThreadPool, QTimer, Signal)
+from PySide6.QtCore import (QDate, QDateTime, QEvent, QObject, QPoint, QPointF, QRunnable, QSettings, QStringListModel,
+                            Qt, QThreadPool, QTime, QTimer, QTimeZone, Signal)
 from PySide6.QtGui import QAction, QColor, QIcon, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QComboBox, QCompleter, QDateEdit, QDialog, QDialogButtonBox, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QVBoxLayout,
@@ -162,12 +163,18 @@ class DateField(QDateEdit):
             self.style().polish(self)
 
     NONE = QDate(1900, 1, 1)
-    changed_iso = Signal(str)                 # "YYYY-MM-DD", or "" for no date
+    changed_iso = Signal(str)                 # "YYYY-MM-DD" (+ " HH:MM[:SS]" and "+hh:mm"), or "" for no date
+    DATE_FORMAT = "d MMM yyyy"
+    TIME_FORMATS = {"minute": " HH:mm", "second": " HH:mm:ss"}
 
     def __init__(self):
         super().__init__()
-        self.setCalendarPopup(True)
-        self.setDisplayFormat("d MMM yyyy")
+        self._loading = True
+        self._time = ""                       # "", "minute" or "second": how much of a time the value has
+        self._tz = ""                         # its offset from UTC ("+02:00"), kept as it came
+        self.setTimeZone(QTimeZone(QTimeZone.UTC))    # a time is the wall clock where the film was shot:
+        self.setCalendarPopup(True)                   # no daylight-saving gap of this computer may move it
+        self.setDisplayFormat(self.DATE_FORMAT)
         self.setMinimumDate(self.NONE)
         self.setMaximumDate(QDate.currentDate())
         self.setSpecialValueText("No date")
@@ -179,18 +186,35 @@ class DateField(QDateEdit):
         # Saved at once: a picked date right away, a typed one when the typing ends (Return or
         # clicking elsewhere). A delayed save could land on the next frame if you moved on quickly.
         self.setKeyboardTracking(False)
-        self.dateChanged.connect(lambda _: None if self._loading else self.changed_iso.emit(self.iso()))
+        self.dateTimeChanged.connect(lambda _: None if self._loading else self.changed_iso.emit(self.iso()))
 
     def iso(self) -> str:
-        return "" if self.date() == self.NONE else self.date().toString("yyyy-MM-dd")
+        if self.date() == self.NONE:
+            return ""
+        day = self.date().toString("yyyy-MM-dd")
+        if not self._time:
+            return day
+        return day + self.time().toString(self.TIME_FORMATS[self._time]) + self._tz
+
+    def _show_time(self, precision: str, tz: str):
+        """Show the time of day (to the minute or second), or only the date ("")."""
+        self._time, self._tz = precision, tz
+        self.setDisplayFormat(self.DATE_FORMAT + self.TIME_FORMATS.get(precision, ""))
+        self.setToolTip("When the film was shot" + (f" (local time, UTC{tz})" if precision and tz else "")
+                        + ". Delete clears it")
 
     def set_iso(self, text: str, empty_text: str = "No date", inherited: bool = False):
+        import re
         self._loading = True
         self.setSpecialValueText(empty_text)
         t = (text or "")[:10]
         parts = [int(x) for x in t.split("-") if x.isdigit()] if t else []
         d = QDate(parts[0], parts[1] if len(parts) > 1 else 1, parts[2] if len(parts) > 2 else 1) if parts else self.NONE
-        self.setDate(d if d.isValid() else self.NONE)
+        d = d if d.isValid() else self.NONE
+        m = re.match(r"[ T](\d{2}):(\d{2})(?::(\d{2}))?\s*([+-]\d{2}:\d{2})?", (text or "")[10:]) if d != self.NONE else None
+        self._show_time(("second" if m.group(3) else "minute") if m else "", m and m.group(4) or "")
+        tod = QTime(int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else QTime(0, 0)
+        self.setDateTime(QDateTime(d, tod if tod.isValid() else QTime(0, 0), QTimeZone(QTimeZone.UTC)))
         self.setProperty("inherited", inherited)
         self.style().unpolish(self)
         self.style().polish(self)
@@ -213,7 +237,11 @@ class DateField(QDateEdit):
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.date() != self.NONE and \
                 self.currentSection() == QDateEdit.NoSection:
-            self.setDate(self.NONE)
+            self._loading = True                          # one change, saved once: no date, no time
+            self._show_time("", "")
+            self.setDateTime(QDateTime(self.NONE, QTime(0, 0), QTimeZone(QTimeZone.UTC)))
+            self._loading = False
+            self.changed_iso.emit(self.iso())
             return
         super().keyPressEvent(e)
 

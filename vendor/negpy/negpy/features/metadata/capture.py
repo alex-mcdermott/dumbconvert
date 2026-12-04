@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 import piexif
@@ -46,6 +46,15 @@ class CaptureDate:
         """EXIF cannot hold a partial date, so the unknown parts are padded."""
         y, mo, d, h, mi, s = _parts(self)
         return f"{y:04d}:{mo:02d}:{d:02d} {h:02d}:{mi:02d}:{s:02d}"
+
+    def utc(self) -> Optional[datetime]:
+        """The instant in UTC, when the time and its offset are both known (else None)."""
+        if not self.tz_offset or self.precision not in ("minute", "second"):
+            return None
+        y, mo, d, h, mi, s = _parts(self)
+        sign = -1 if self.tz_offset.startswith("-") else 1
+        hours, minutes = int(self.tz_offset[1:3]), int(self.tz_offset[4:6])
+        return datetime(y, mo, d, h, mi, s) - sign * timedelta(hours=hours, minutes=minutes)
 
     def compact(self) -> str:
         y, mo, d, _h, _mi, _s = _parts(self)
@@ -172,9 +181,10 @@ def _dms(value: float) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int
     return (degrees, 1), (minutes, 1), (int(seconds), 100)
 
 
-def exif_gps_rationals(lat: float, lon: float) -> dict:
-    """A piexif GPS IFD for a WGS-84 position."""
-    return {
+def exif_gps_rationals(lat: float, lon: float, altitude: Optional[float] = None, utc: Optional[datetime] = None) -> dict:
+    """A piexif GPS IFD for a WGS-84 position, with its altitude (metres) and the UTC time of
+    the fix when known."""
+    gps = {
         piexif.GPSIFD.GPSVersionID: (2, 3, 0, 0),
         piexif.GPSIFD.GPSLatitudeRef: b"N" if lat >= 0 else b"S",
         piexif.GPSIFD.GPSLatitude: _dms(lat),
@@ -182,6 +192,13 @@ def exif_gps_rationals(lat: float, lon: float) -> dict:
         piexif.GPSIFD.GPSLongitude: _dms(lon),
         piexif.GPSIFD.GPSMapDatum: b"WGS-84",
     }
+    if altitude is not None and math.isfinite(altitude):
+        gps[piexif.GPSIFD.GPSAltitudeRef] = 0 if altitude >= 0 else 1
+        gps[piexif.GPSIFD.GPSAltitude] = (round(abs(altitude) * 100), 100)
+    if utc is not None:
+        gps[piexif.GPSIFD.GPSDateStamp] = utc.strftime("%Y:%m:%d").encode()
+        gps[piexif.GPSIFD.GPSTimeStamp] = ((utc.hour, 1), (utc.minute, 1), (utc.second, 1))
+    return gps
 
 
 def xmp_gps(lat: float, lon: float) -> tuple[str, str]:
