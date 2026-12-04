@@ -61,7 +61,7 @@ The defaults:
 The six corrections sit under the left hand (Q W E above A S D), so it never has to move: hold one and
 press ↑ or ↓ with the right hand, which is on the arrows anyway to move through the frames. Each colour is one control with two directions: less
 cyan is more red, which is why the on-screen C column has a cyan + and a red −. Unassigned actions you can
-put on a key: one-step + / − keys for every correction, copy, paste, undo, redo, export.
+put on a key: one-step + / − keys for every correction, copy, paste, undo, redo, export, Rename Scans, Undo Rename.
 
 Always the same (Ctrl instead of Cmd on Windows and Linux): Cmd+Z / Cmd+Shift+Z undo/redo, Cmd+C / Cmd+V copy/paste settings, Cmd+A select every frame
 (then any correction changes them all), Cmd+E export, Esc to leave a text field. Letters typed in text fields
@@ -116,7 +116,7 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
 
 ## Export formats
 
-**Export…** opens one dialog with every option: what to export (everything, this group, or the selected frames), format, size (full, long edge in pixels, or print size in cm at a dpi), colour space (sRGB, Display P3, Adobe RGB), a file-name pattern (`{name}`, `{roll}`, `{film}`, `{frame}`, `{camera}`), keep both or overwrite, one subfolder per roll, and Show in Finder (Explorer on Windows, the file manager on Linux). Every format gets the crop, rotation
+**Export…** opens one dialog with every option: what to export (everything, this group, or the selected frames), format, size (full, long edge in pixels, or print size in cm at a dpi), colour space (sRGB, Display P3, Adobe RGB), a file-name pattern (see [File names](#file-names)), keep both or overwrite, one subfolder per roll, and Show in Finder (Explorer on Windows, the file manager on Linux). Every format gets the crop, rotation
 and all adjustments, plus the roll's camera and film in its metadata.
 
 | Format | Best for |
@@ -129,6 +129,55 @@ and all adjustments, plus the roll's camera and film in its metadata.
 | **DNG (lossless, 16-bit, large files)** | The same picture with all three colours per pixel, exact 16-bit linear data. About 3× larger (≈85–105 MB for 24 MP), because film grain barely compresses. Saved as `*_lossless.dng`. |
 
 JPEG XL has no Adobe RGB: with that colour space chosen, JPEG XL files are saved in Display P3.
+
+## File names
+
+Export and Rename Scans name files with the same pattern. Beside it, a few ready ones: **Original name**
+(`{name}`), **Film - Format - Roll - Frame** (`{film} - {format} - Roll {roll_number} - {n}`, which gives
+`Kodak Gold 200 - 35mm - Roll 7 - 12`) and **Roll_Frame** (`{roll}_{frame}`). The example under it shows the result.
+
+| Token | |
+|---|---|
+| `{name}` | the scan's own file name, without its extension |
+| `{roll}` | the roll's name (its folder's, unless you renamed it) |
+| `{roll_number}` | the N of "Roll N" (also Roll7, roll_07) in the roll's name, else in the scan's |
+| `{film}` | the film stock |
+| `{format}` | 35mm, 120, 220, 127, 110 or 4x5 when the roll's or the scan's name says so, else the film stock's (NegPy's catalogue lists every stock as 35mm) |
+| `{iso}` | the film's speed as shot: a 400 film pushed one stop is 800 |
+| `{camera}`, `{lens}`, `{date}` | from the Exif tab (the frame's own, else the roll's); the date as 2024-06-21 |
+| `{frame}` | the frame's number in the roll, two digits (01) |
+| `{n}` | the same number without zeros in front (1) |
+| `{frame:3}`, `{n:3}` | that number with three digits (001); any width works |
+
+A token the app does not know, or a half-typed one, is left out; characters that files cannot have
+become `-`.
+
+## Rename Scans
+
+Scans come off the camera as `DSCF1234.RAF`; **Rename Scans…** gives the files themselves names like
+`Kodak Gold 200 - 35mm - Roll 7 - 12.RAF`. It renames the selected frames (right-click the filmstrip) or a whole
+roll (right-click the roll, or **Rename Scans…** in its details; also an action you can put on a key). Only the
+names change, never the files' content, and only when you press Rename.
+
+- The window shows every scan's old and new name before anything happens. **First number** is the number the
+  first frame gets ({frame}, {n}); the rest count on in the roll's order. Selected frames start from the first
+  one's place in the roll.
+- A name that cannot be used is marked ⚠ and Rename stays off: a file of that name is already there (never
+  replaced), two frames would get one name (Windows and macOS see `a.raf` and `A.raf` as one), or the name is
+  not allowed (Windows keeps `CON`, `NUL`, `COM1`…).
+- **Sidecars** move with their scan: the files other raw editors keep beside it with its name
+  (`DSCF1234.xmp`, `DSCF1234.RAF.xmp`, `.acr`, `.pp3`, `.dop`, `.fprc`) and a Capture One session's
+  `CaptureOne/Settings*/DSCF1234.RAF.cos`. What they hold is not changed: a catalogue (Lightroom, Capture One)
+  that knows a scan by its old name has to be told about the new one.
+- Swapping names and changing only the case work: every file first gets a temporary name, then its new one.
+  If anything fails halfway (a scan open in another program, a disconnected drive), every file gets its old name
+  back and a message says why.
+- The frames keep their adjustments, undo history and EXIF; the saved session and the recovery file name the
+  new files.
+- **Undo Rename** (in the status bar after a rename, in the Rename Scans window, or on a key) names the last batch
+  back, also after a restart: the batch is kept in `last_rename.json` in the app's data folder.
+- When a whole roll is renamed and its film and roll number are known, the roll itself can be named
+  `<Film> - <format> - Roll N` too.
 
 ## Contact sheet
 
@@ -147,6 +196,7 @@ does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-
 | `simpleneg/engine.py` | Maps DumbConvert's sliders onto NegPy's `WorkspaceConfig` and calls its renderer. **Start here.** |
 | `simpleneg/app.py` | The window: film strip, preview, sliders, export. |
 | `simpleneg/keys.py` | Key bindings: the list of actions, the defaults, the keyboard drawing, saving. |
+| `simpleneg/rename.py` | Rename Scans: checks the new names, renames scans with their sidecars (all or nothing), and names them back. |
 | `vendor/negpy/` | NegPy's conversion engine (a trimmed copy, changed for this app). Its `docs/PIPELINE.md` explains the colour science. |
 
 ## How the controls map to NegPy

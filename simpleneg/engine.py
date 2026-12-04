@@ -785,6 +785,14 @@ def scan_details(path: Path) -> dict:
     return d
 
 
+def scan_renamed(old: Path, new: Path) -> None:
+    """A scan was renamed (Rename Scans): what was read from it stays known under its new name.
+    NegPy's decode cache needs nothing: it is keyed by source_hash, which a new name changes."""
+    for cache in (_exposures, _details):
+        if old in cache:
+            cache[new] = cache.pop(old)
+
+
 def source_long_edge(path: Path) -> int:
     """The scan's long edge in pixels, read from the file header (fast): where 100% zoom is."""
     try:
@@ -836,23 +844,57 @@ class ExportOptions:
 
 COLOR_SPACES = {"sRGB": "sRGB (sharing, web)", "P3 D65": "Display P3 (Apple screens)",
                 "Adobe RGB": "Adobe RGB (printing, editing)"}
-NAME_TOKENS = "{name} original file name · {roll} roll name · {film} film stock · {frame} frame number · {camera}"
+NAME_TOKENS = ("{name} the scan's name · {roll} roll name · {roll_number} the N of “Roll N” · {film} film stock · "
+               "{format} 35mm, 120… · {iso} film speed · {camera} · {lens} · {date} date shot · "
+               "{frame} frame number (01) · {n} the same, unpadded (1) · {frame:3} three digits (001)")
+# A few ready patterns, offered next to the file name (Export, Rename Scans).
+NAME_PRESETS = {"Original name": "{name}",
+                "Film - Format - Roll - Frame": "{film} - {format} - Roll {roll_number} - {n}",
+                "Roll_Frame": "{roll}_{frame}"}
+# Number tokens and their digits when the pattern does not say ({frame} was always two: 01)
+_NUMBER_WIDTH = {"frame": 2, "n": 1, "roll_number": 1}
 
 
 def file_name(pattern: str, tokens: dict) -> str:
-    """Fill a pattern like "{roll}_{film}_{frame}" and make it safe as a file name."""
+    """Fill a pattern like "{roll}_{film}_{frame}" and make it safe as a file name.
+    A number token takes a width: {frame:3} -> 001, {n} -> 1. Unknown tokens are left out."""
     import re
 
-    class Missing(dict):
-        def __missing__(self, key):
-            return ""
-    try:
-        name = pattern.format_map(Missing(tokens)) if pattern.strip() else tokens.get("name", "image")
-    except (ValueError, IndexError, KeyError, AttributeError, TypeError):
-        name = re.sub(r"[{}]", "", pattern)          # a lone "{" or a half-typed token: keep the words
+    def fill(m):
+        key, spec = m.group(1), m.group(2)
+        value = tokens.get(key, "")
+        text = "" if value is None else str(value).strip()
+        if key in _NUMBER_WIDTH and text.isdigit():
+            width = int(spec) if spec and spec.isdigit() else _NUMBER_WIDTH[key]
+            return str(int(text)).zfill(min(width, 9))
+        return text
+    if pattern.strip():
+        name = re.sub(r"\{(\w+)(?::([^{}]*))?\}", fill, pattern)
+        name = re.sub(r"[{}]", "", name)              # a lone "{" or a half-typed token: keep the words
+    else:
+        name = tokens.get("name", "image")
     name = re.sub(r"[\\/:*?\"<>|]+", "-", name)          # characters not allowed in file names
-    name = re.sub(r"\s+", " ", name).strip(" ._-")
+    name = re.sub(r"\s+", " ", name)
+    name = re.sub(r" -(?: -)+ ", " - ", name).strip(" ._-")   # " - " around a token with nothing in it
     return name or tokens.get("name", "image")
+
+
+def roll_number(text: str) -> str:
+    """The N of "Roll N" (or Roll7, roll_07) in a roll's or a scan's name, "" when there is none."""
+    import re
+    m = re.search(r"roll\s*[-_#.]?\s*(\d+)", text, re.IGNORECASE)
+    return str(int(m.group(1))) if m else ""
+
+
+def film_format(*texts: str, stock: dict | None = None) -> str:
+    """The film's format (35mm, 120, …) as the roll's or the scan's name says it, else the stock's."""
+    import re
+    for text in texts:
+        m = re.search(r"(?<![a-z0-9])(35 ?mm|4x5)(?![a-z0-9])|(?:^|[\s_-])(120|220|127|110)(?=$|[\s_-])",
+                      text or "", re.IGNORECASE)
+        if m:
+            return (m.group(1) or m.group(2)).replace(" ", "").lower()
+    return str((stock or {}).get("format") or "")
 
 
 # Files written during this run of the app. Exports run on several threads at once: two frames

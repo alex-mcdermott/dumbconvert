@@ -38,7 +38,7 @@
 - **Any format.** JPEG, HEIC, TIFF, PNG, AVIF, JPEG XL, WebP, or DNG for your raw editor.
 - **Dust, your way.** Click a speck, or draw around an area and let it find the dust and scratches.
 - **Contact sheets.** A whole roll on one sheet, film edges included.
-- **Private.** Your scans are never changed and never uploaded.
+- **Private.** Your scans are never changed and never uploaded (Rename Scans renames them, only when you ask).
 
 Made for negatives scanned with a digital camera over a white light, colour or B&W.
 
