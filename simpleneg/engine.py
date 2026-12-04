@@ -1008,7 +1008,7 @@ def _ram_bytes() -> float:
 
 
 # Each background thread (thumbnails, roll analysis, auto tools) keeps its own NegPy engine with
-# decoded scans for the app's whole life: on a 61 MP X-T5 scan about 0.5 GB resident and 1.2 GB
+# decoded scans for the app's whole life: on a 40 MP X-T5 scan about 0.5 GB resident and 1.2 GB
 # committed per thread. Qt's global pool starts one thread per logical CPU, so a 32-thread desktop
 # peaked at 20 GB in use (36 GB committed) adding one roll, against 4 GB at 8 threads, for thumbnails
 # that came in only about a quarter faster. A thread per 4 GB of memory, at most 8.
