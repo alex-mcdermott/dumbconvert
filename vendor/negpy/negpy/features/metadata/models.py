@@ -171,7 +171,24 @@ class MetadataConfig:
     # explicit tuple is per-frame and is not overwritten by sticky.
     description_fields: Optional[tuple[str, ...]] = None
 
+    # DumbConvert: what a Lightroom metadata preset would add (Negative Lab Pro's exports carry
+    # all of these). Empty = not written.
+    artist: str = ""  # EXIF Artist, XMP dc:creator
+    copyright: str = ""  # EXIF Copyright, XMP dc:rights
+    # A finished caption, written as-is to ImageDescription and dc:description in place of the
+    # one built from description_fields (a caller that composes its own, several lines long).
+    description_text: str = ""
+    # XMP dc:subject in place of the film fields NegPy lists there by itself.
+    keywords: tuple[str, ...] = ()
+    notes: str = ""  # negpy:Notes
+    rating: Optional[int] = None  # xmp:Rating 0..5; None keeps the source's
+    focal_length_35mm: Optional[float] = None  # EXIF FocalLengthIn35mmFilm (medium format)
+    location_name: str = ""  # the place itself (a park, a street): Iptc4xmpCore:Location
+    location_country_code: str = ""  # ISO 3166 code: Iptc4xmpCore:CountryCode
+
     def __post_init__(self) -> None:
+        if not isinstance(self.keywords, tuple):  # JSON gives back a list; keep the config hashable
+            object.__setattr__(self, "keywords", tuple(str(k) for k in (self.keywords or ())))
         if self.description_fields is None:
             return
         normalized = normalize_description_fields(self.description_fields)
