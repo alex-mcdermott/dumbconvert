@@ -99,6 +99,7 @@ class MetadataPayload:
     capture_date: Optional[CaptureDate] = None
     gps_latitude: Optional[float] = None
     gps_longitude: Optional[float] = None
+    gps_altitude: Optional[float] = None
     location_city: str = ""
     location_state: str = ""
     location_country: str = ""
@@ -371,6 +372,7 @@ def build_metadata_payload(
         capture_date=capture_date,
         gps_latitude=config.gps_latitude,
         gps_longitude=config.gps_longitude,
+        gps_altitude=config.gps_altitude,
         location_city=config.location_city.strip(),
         location_state=config.location_state.strip(),
         location_country=config.location_country.strip(),
@@ -421,6 +423,7 @@ def build_metadata_payload(
         capture_date=draft.capture_date,
         gps_latitude=draft.gps_latitude,
         gps_longitude=draft.gps_longitude,
+        gps_altitude=draft.gps_altitude,
         location_city=draft.location_city,
         location_state=draft.location_state,
         location_country=draft.location_country,

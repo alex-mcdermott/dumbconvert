@@ -223,7 +223,8 @@ def _build_custom_exif(payload: MetadataPayload) -> dict:
 
     gps: dict = {}
     if payload.gps_latitude is not None and payload.gps_longitude is not None:
-        gps = exif_gps_rationals(payload.gps_latitude, payload.gps_longitude)
+        utc = payload.capture_date.utc() if payload.capture_date is not None else None
+        gps = exif_gps_rationals(payload.gps_latitude, payload.gps_longitude, payload.gps_altitude, utc)
 
     return {"0th": zeroth, "Exif": exif, "GPS": gps, "Interop": {}, "1st": {}}
 
