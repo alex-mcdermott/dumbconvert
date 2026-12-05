@@ -332,6 +332,14 @@ def _use_half_size_decode(raw: Any) -> bool:
     return not isinstance(raw, NonStandardFileWrapper) and not is_xtrans(raw)
 
 
+def _fast_decode_demosaic(raw: Any, demosaic: str) -> str:
+    """The demosaic of a fast decode. X-Trans takes no half_size, so with no demosaic chosen it
+    takes PPG, LibRaw's 1-pass Markesteijn, as the PreviewManager fast path does."""
+    if DemosaicMode(demosaic) == DemosaicMode.AUTO and not isinstance(raw, NonStandardFileWrapper) and is_xtrans(raw):
+        return DemosaicMode.PPG
+    return demosaic
+
+
 _DERIVE_RESOLUTION: Any = object()
 
 
@@ -1089,7 +1097,8 @@ class ImageProcessor:
         """Decode one RAW to sensor-native (output_color=raw), linear RGB.
 
         `fast` allows a half-size decode (contact-sheet tiles); ignored where
-        half_size would distort colors (see _use_half_size_decode).
+        half_size would distort colors (see _use_half_size_decode), and an
+        X-Trans scan takes a 1-pass demosaic instead (_fast_decode_demosaic).
 
         `wb_override` decodes on someone else's white balance instead of this file's own.
         Frames of one bracket must share a scale or the exposure ratios solved between them
@@ -1115,7 +1124,7 @@ class ImageProcessor:
         """
         ctx_mgr, metadata = loader_factory.get_loader(file_path, linear_raw=linear_raw, positive_decode=positive_decode, load_ir=load_ir)
         with ctx_mgr as raw:
-            algo = get_best_demosaic_algorithm(raw, demosaic)
+            algo = get_best_demosaic_algorithm(raw, _fast_decode_demosaic(raw, demosaic) if fast else demosaic)
             # Read before postprocess: camera_whitebalance is sensor metadata, unaffected by it,
             # and highlight_reconstruction_bright_gain needs it ahead of the postprocess call.
             camera_wb = camera_wb_multipliers(raw)

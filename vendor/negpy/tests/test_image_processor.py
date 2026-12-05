@@ -476,3 +476,24 @@ def test_an_8bit_export_to_a_profile_lcms_refuses_stays_tagged_with_the_working_
 
     assert out.shape == (8, 8, 3) and out.dtype == np.uint8
     assert icc == proc._get_target_icc_bytes(WORKING_COLOR_SPACE, None)
+
+
+def test_fast_decode_demosaic_rules(monkeypatch) -> None:
+    import negpy.services.rendering.image_processor as ip
+    from negpy.features.process.models import DemosaicMode
+
+    class _Raw:
+        pass
+
+    # X-Trans with no demosaic chosen: the fast decode takes the 1-pass Markesteijn.
+    monkeypatch.setattr(ip, "is_xtrans", lambda raw: True)
+    assert ip._fast_decode_demosaic(_Raw(), DemosaicMode.AUTO) == DemosaicMode.PPG
+    # A demosaic the user chose is kept.
+    assert ip._fast_decode_demosaic(_Raw(), DemosaicMode.AHD) == DemosaicMode.AHD
+
+    # Bayer and de-mosaiced sources keep theirs.
+    monkeypatch.setattr(ip, "is_xtrans", lambda raw: False)
+    assert ip._fast_decode_demosaic(_Raw(), DemosaicMode.AUTO) == DemosaicMode.AUTO
+    monkeypatch.setattr(ip, "is_xtrans", lambda raw: True)
+    wrapper = object.__new__(ip.NonStandardFileWrapper)
+    assert ip._fast_decode_demosaic(wrapper, DemosaicMode.AUTO) == DemosaicMode.AUTO
