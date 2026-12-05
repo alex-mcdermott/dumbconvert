@@ -485,9 +485,9 @@ def test_fast_decode_demosaic_rules(monkeypatch) -> None:
     class _Raw:
         pass
 
-    # X-Trans with no demosaic chosen: the fast decode takes the 1-pass Markesteijn.
+    # X-Trans with no demosaic chosen: the fast decode interpolates linearly.
     monkeypatch.setattr(ip, "is_xtrans", lambda raw: True)
-    assert ip._fast_decode_demosaic(_Raw(), DemosaicMode.AUTO) == DemosaicMode.PPG
+    assert ip._fast_decode_demosaic(_Raw(), DemosaicMode.AUTO) == DemosaicMode.LINEAR
     # A demosaic the user chose is kept.
     assert ip._fast_decode_demosaic(_Raw(), DemosaicMode.AHD) == DemosaicMode.AHD
 
