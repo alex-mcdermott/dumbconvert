@@ -1620,12 +1620,13 @@ class AnalyseRollAgainTest(AppTestCase):
 
     def test_analysing_again_measures_inside_the_crops(self):
         import tifffile
-        folder = support.TMP / "rolls" / "Black edge roll"
+        folder = support.TMP / "rolls" / "Fogged band roll"
         if not folder.exists():
             for i in range(3):                    # a light leak down the left of every scan: fogged, black film
                 path = support.negative(folder / f"frame{i + 1:02d}.tif", exposure=0.8 + 0.15 * i)
                 scan = tifffile.imread(path)
-                scan[:, :scan.shape[1] // 4] = 130
+                # dense, not opaque: an unlit band (a holder) is left out of the meters by itself
+                scan[:, :scan.shape[1] // 4] = scan.max() // 200
                 tifffile.imwrite(path, scan, photometric="rgb")
         self.win = win = window()
         win.add_rolls([folder])
