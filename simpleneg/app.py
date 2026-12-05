@@ -3269,6 +3269,9 @@ CATALOG_FORMAT = "dumbconvert-catalog"
 CATALOG_VERSION = 1
 CATALOG_SETTINGS_PATHS = ("flat_field",)     # Settings fields that hold a path to a file
 CATALOG_GROUP_PATHS = ("flat_field",)       # roll fields that hold a path to a file (its lens correction)
+# The lens corrections (Settings) are saved with the rolls too: "lens_corrections", a list of
+# {"name", "path"}, and "new_roll_lens_correction", the path new rolls get. A catalog that has them
+# brings its own list when it opens; one saved before it had them leaves the list as it is.
 PREF_DEFAULTS.update(catalog="", recent_catalogs="")   # the catalog last open, and the recent ones
 
 
@@ -3299,10 +3302,16 @@ def local_path(value, base: Path) -> tuple[str, bool]:
 
 
 def catalog_paths(data: dict, fn) -> dict:
-    """A copy of a session with `fn` applied to every path in it: each scan, and the path-valued
-    settings (CATALOG_SETTINGS_PATHS of a frame, CATALOG_GROUP_PATHS of a roll)."""
+    """A copy of a session with `fn` applied to every path in it: each scan, the path-valued
+    settings (CATALOG_SETTINGS_PATHS of a frame, CATALOG_GROUP_PATHS of a roll), and the lens
+    corrections' flat-field photos."""
     import copy
     data = copy.deepcopy(data)
+    for entry in data.get("lens_corrections") or []:
+        if isinstance(entry, dict) and entry.get("path"):
+            entry["path"] = fn(entry["path"])
+    if data.get("new_roll_lens_correction"):
+        data["new_roll_lens_correction"] = fn(data["new_roll_lens_correction"])
     for g in data.get("groups", []):
         for k in CATALOG_GROUP_PATHS:
             if g.get(k):
@@ -4951,8 +4960,24 @@ class MainWindow(QMainWindow):
         return name
 
     def _save_flat_library(self):
+        """The list is saved with the rolls (the session, the catalog) and kept in the preferences
+        as well, for a session that starts without one."""
         import json
         set_pref("lens_corrections", json.dumps(self.flat_library))
+        self._lens_changed()
+
+    def _lens_changed(self):
+        if getattr(self, "groups", None):
+            self._update_saved_mark()                # the open rolls (and catalog) have changes to save
+
+    def load_flat_library(self, entries: list, default: str | None):
+        """The lens corrections a session or catalog was saved with take the list's place."""
+        self.flat_library = [[str(e["name"]), str(e["path"])] for e in entries
+                             if isinstance(e, dict) and e.get("name") and e.get("path")]
+        self.flat_field = default if default in (p for _n, p in self.flat_library) else None
+        set_pref("flat_field", self.flat_field or "")
+        self._save_flat_library()
+        self._refresh_flat_boxes()
 
     def flat_label_for(self, path: str | None) -> str:
         """What a lens correction is called: its name in the list, else its file name."""
@@ -5000,6 +5025,7 @@ class MainWindow(QMainWindow):
         self.flat_field = path
         set_pref("flat_field", path or "")
         self._refresh_flat_boxes()
+        self._lens_changed()
 
     def ask_rename_flat(self):
         from PySide6.QtWidgets import QInputDialog
@@ -5593,7 +5619,9 @@ class MainWindow(QMainWindow):
              "location": g.location, "location_label": g.location_label, "push_pull": g.push_pull, "meta": dict(g.meta),
              "flat_field": g.flat_field or "",   # the photo's path, so the roll keeps it if the list changes
              "photos": [{"path": str(ph.path), "settings": asdict(ph.settings), "exif": ph.exif} for ph in g.photos]}
-            for g in self.groups]}
+            for g in self.groups],
+            "lens_corrections": [{"name": n, "path": p} for n, p in self.flat_library],
+            "new_roll_lens_correction": self.flat_field or ""}
 
     def _session_path(self) -> Path:
         return self._recovery_path().with_name("session.json")
@@ -5601,8 +5629,9 @@ class MainWindow(QMainWindow):
     def _session_text(self, data: dict | None = None) -> str:
         """The session's content, to compare: what a save keeps (no process id, no save time)."""
         import json
-        groups = (data if data is not None else self._session()).get("groups", [])
-        return json.dumps(groups, sort_keys=True, default=str)
+        data = data if data is not None else self._session()
+        kept = {k: data.get(k) for k in ("groups", "lens_corrections", "new_roll_lens_correction")}
+        return json.dumps(kept, sort_keys=True, default=str)
 
     def session_dirty(self) -> bool:
         """Rolls are open and they changed since the last save (or were never saved)."""
@@ -5735,6 +5764,8 @@ class MainWindow(QMainWindow):
             return tuple(tuples(x) for x in v) if isinstance(v, list) else v
         fields_ = engine.Settings.__dataclass_fields__
         last = None
+        if isinstance(data.get("lens_corrections"), list):     # saved before there was one: the list stays
+            self.load_flat_library(data["lens_corrections"], data.get("new_roll_lens_correction") or None)
         for gd in data.get("groups", []):
             entries = [ph for ph in gd.get("photos", []) if ph.get("path")]   # missing scans too (Locate…)
             if not entries:

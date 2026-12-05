@@ -1921,6 +1921,60 @@ class CatalogTest(AppTestCase):
         self.assertNotIn("missing", fresh.groups[0].label()[1])
         self.assertTrue(fresh.session_dirty(), "the new places are not saved yet")
 
+    def test_the_lens_corrections_travel_with_the_catalog(self):
+        import json
+        import shutil
+        for key in ("flat_field", "lens_corrections"):
+            app.set_pref(key, "")
+            self.addCleanup(app.set_pref, key, "")
+        film = self.drive()
+        flat35 = str(support.flat_photo(film / "Flats" / "Panel 35mm.tif", size=(120, 180)))
+        flat120 = str(support.flat_photo(film / "Flats" / "Panel 120.tif", size=(120, 180)))
+        win = self.opened(film)
+        win.add_flat(flat35)
+        win.add_flat(flat120, "Medium format")
+        win.set_flat(flat35)
+        cat = film / "Film.dumbconvert"
+        self.assertTrue(win.save_catalog(cat))
+        data = json.loads(cat.read_text(encoding="utf-8"))
+        self.assertEqual([(e["name"], e["path"]["rel"]) for e in data["lens_corrections"]],
+                         [("Panel 35mm", "Flats/Panel 35mm.tif"), ("Medium format", "Flats/Panel 120.tif")])
+        self.assertEqual(data["new_roll_lens_correction"]["rel"], "Flats/Panel 35mm.tif")
+        win.rename_flat(flat120, "120 at f/11")       # the list is part of what Cmd+S saves
+        self.assertTrue(win.session_dirty(), "a lens correction renamed did not count as a change")
+        self.assertTrue(win.save_session())
+        self.assertFalse(win.session_dirty())
+        close(win)
+
+        app.set_pref("lens_corrections", "")         # another computer: none of its own
+        app.set_pref("flat_field", "")
+        moved = self.root / "F" / "Film"
+        moved.parent.mkdir()
+        shutil.move(str(film), str(moved))
+        fresh = window(1440, 900)
+        self.assertTrue(fresh.open_catalog(moved / "Film.dumbconvert"))
+        idle(fresh)
+        flats = moved / "Flats"
+        self.assertEqual(fresh.flat_library, [["Panel 35mm", str(flats / "Panel 35mm.tif")],
+                                              ["120 at f/11", str(flats / "Panel 120.tif")]])
+        self.assertEqual(fresh.flat_field, str(flats / "Panel 35mm.tif"))
+        self.assertEqual(fresh.flat_box.currentText(), "Panel 35mm")
+        self.assertFalse(fresh.session_dirty())
+        self.assertEqual(json.loads(app.pref("lens_corrections"))[1], ["120 at f/11", str(flats / "Panel 120.tif")],
+                         "a session started without a catalog would not have the list")
+        close(fresh)
+
+        raw = json.loads((moved / "Film.dumbconvert").read_text(encoding="utf-8"))
+        for key in ("lens_corrections", "new_roll_lens_correction"):   # a catalog saved before it kept them
+            raw.pop(key)
+        (moved / "Film.dumbconvert").write_text(json.dumps(raw), encoding="utf-8")
+        older = window(1440, 900)
+        older.load_flat_library([{"name": "Own panel", "path": flat35}], flat35)
+        self.assertTrue(older.open_catalog(moved / "Film.dumbconvert"))
+        idle(older)
+        self.assertEqual(older.flat_library, [["Own panel", flat35]], "an older catalog emptied the list")
+        self.assertEqual(older.flat_field, flat35)
+
     def test_opening_asks_to_save_unsaved_rolls_first(self):
         film = self.drive()
         win = self.opened(film)
@@ -2092,17 +2146,19 @@ class LensCorrectionTest(AppTestCase):
 
         data = win._session()                         # the path is kept, not the name
         self.assertEqual([g["flat_field"] for g in data["groups"]], ["", flat120])
-        old = {**data, "groups": [{k: v for k, v in g.items() if k != "flat_field"} for g in data["groups"]]}
+        old = {"groups": [{k: v for k, v in g.items() if k != "flat_field"} for g in data["groups"]]}
         win.set_flat(flat35)
+        older = window()                              # saved before rolls had their own: the default
+        older.restore_session(old)
+        idle(older)
+        self.assertEqual([ph.settings.flat_field for ph in older.all_photos()], [flat35] * 4)
         fresh = window()
         fresh.restore_session(data)
         idle(fresh)
         self.assertEqual([g.flat_field for g in fresh.groups], ["", flat120])
         self.assertEqual([ph.settings.flat_field for ph in fresh.all_photos()], [None, None, flat120, flat120])
-        older = window()                              # saved before rolls had their own: the default
-        older.restore_session(old)
-        idle(older)
-        self.assertEqual([ph.settings.flat_field for ph in older.all_photos()], [flat35] * 4)
+        self.assertEqual(fresh.flat_library, [["Panel 35mm", flat35]], "the session's list did not come back")
+        self.assertIsNone(fresh.flat_field)
 
     def test_the_flat_field_of_before_joins_the_list(self):
         flat = str(support.flat_photo(support.TMP / "lens" / "Old panel.tif"))

@@ -343,6 +343,13 @@ opens with everything in place. When the relative path finds nothing the absolut
 catalog moved, the scans did not). A scan on another drive than the catalog has only its absolute
 path. Settings that are paths (the flat field) are written the same way.
 
+**Lens corrections go with it.** The list of flat fields in Settings, with their names and the one new
+rolls get, is saved with the rolls: in the catalog (and in the saved session). Opening a catalog brings
+its list, so a drive moved to another computer has its lens corrections ready; keep the flat-field
+photos in the catalog's folder (`E:\Film\Flats\`) and they move with it. A catalog saved before
+it kept the list leaves the list as it was. The list of the last session or catalog is also kept
+in the app's preferences, for a session started without one.
+
 **Missing scans.** A frame whose scan is in neither place stays in its roll, marked Missing in the
 filmstrip, with the count on the roll's card; it keeps its adjustments and is saved with the rest,
 and is left out of exports, contact sheets and the roll's colour baseline until it is found.
