@@ -20,6 +20,13 @@ When you add scans you choose how they are analysed:
     Lab print colours (see below); respools of Kodak Vision3 (CineStill, Flic Film, Silbersalz35)
     use Vision3's;
   - changing the stock while the roll is being analysed starts a new analysis at once;
+  - each frame is measured inside its crop or auto crop (NegPy's `analysis_rect`; its Re-measure
+    Inside Crop area if it has one), a frame with no crop on the whole scan less a 5 % edge. A roll
+    is analysed when it is added, before anything is cropped, so a light leak or a black border on
+    the scan can count. After cropping, right-click the roll > **Analyse Roll Again** (or give
+    *Analyse this roll again* a key in the Keys tab): the roll is measured again inside the crops
+    and gets a new baseline. Like the first analysis it is not an undo step and leaves each frame's
+    own edits alone;
   - film, camera, roll name and frame number are written into the exported file (EXIF/XMP).
     The scan's own EXIF is not copied, because it names the scanning camera.
 - **Single frames** (drop on the right half): each picture is analysed on its own.

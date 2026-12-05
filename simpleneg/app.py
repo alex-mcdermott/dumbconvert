@@ -3442,6 +3442,7 @@ class MainWindow(QMainWindow):
             "redo": (self.redo, None),
             "export": (self.open_export, None),
             "contact_sheet": (self.open_contact_sheet, None),
+            "analyse_roll": (self.analyse_roll_again, None),
             "keys": (lambda: self.set_tab(2), None),
         }
         for field_ in self.STEPPERS:               # density_up / density_down, ...
@@ -4780,6 +4781,10 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         if g.kind == "roll":
             m.addAction("Contact Sheet…", lambda: self.open_contact_sheet(g))
+            again = m.addAction("Analyse Roll Again", lambda: self.analyse_roll_again(g))
+            again.setToolTip("Measure every frame again inside its crop, for the roll's colour baseline")
+            again.setEnabled(g.film_chosen and bool(g.photos))
+            m.setToolTipsVisible(True)
             m.addSeparator()
         m.addAction("Remove Roll from List…" if g.kind == "roll" else "Remove All Single Frames from List…",
                     lambda: self.confirm_remove_group(g))
@@ -5271,8 +5276,9 @@ class MainWindow(QMainWindow):
     # ----- Roll analysis ---------------------------------------------------
     def analyze_roll(self, g: Group):
         """Measure the roll for one colour baseline. Only once its film stock is chosen (the film
-        decides what is measured). A newer analysis cancels the one running: it stops at its next
-        frame and its result is dropped."""
+        decides what is measured). Each frame is measured inside its crop (or its Re-measure Inside
+        Crop area), a frame with no crop on the whole scan. A newer analysis cancels the one running:
+        it stops at its next frame and its result is dropped."""
         if g.kind != "roll" or not g.photos:
             return
         if not g.film_chosen:                     # the film first: nothing to measure for yet
@@ -5286,6 +5292,9 @@ class MainWindow(QMainWindow):
         frames = [(ph.path, ph.settings.copy()) for ph in members]
         if not frames:
             return
+        for _path, st in frames:                  # copies: the frames' own settings stay as they are
+            if st.analysis_rect is None:
+                st.analysis_rect = st.crop or (st.auto_rect if st.auto_crop else None)
         g.analysis_id += 1
         mine = g.analysis_id
         g.analyzing, g.analyzed = True, False
@@ -5363,6 +5372,15 @@ class MainWindow(QMainWindow):
                 self.roll_progress.show_done(g.name)
         self._refresh_group_item(g)
         self._update_roll_status(g)
+
+    def analyse_roll_again(self, g: Group | None = None):
+        """Measure the roll again, each frame inside its crop as it is now. From the roll's
+        right-click menu or a key. Like the first analysis, it sets only the roll's colour
+        baseline: the frames' own edits stay, and it is not an undo step."""
+        g = g or self.group
+        if not g or g.kind != "roll" or not g.photos:
+            return
+        self.analyze_roll(g)
 
     def _reanalyze_rolls(self):
         for g in self.groups:
