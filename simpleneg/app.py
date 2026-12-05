@@ -137,6 +137,7 @@ FILM_NEEDED = "Choose the film stock"   # a roll's card until it has one: colour
 
 # Settings that come from measuring or from the scanning setup, not from editing a frame.
 NOT_EDITS = ("roll_floors", "roll_ceils", "roll_axis", "roll_slope", "raw_wb", "flat_field", "light", "film", "grayscale",  # from the setup / film stock
+             "stock_look",
              "auto_rect", "auto_key")                                                     # where Auto crop found the frame
 # Settings that stay with one frame when copying settings to other frames.
 PER_FRAME = ("rotation", "fine_rotation", "mirror", "crop", "auto_crop", "auto_rect", "auto_key", "analysis_rect",
@@ -5815,6 +5816,7 @@ class MainWindow(QMainWindow):
                     pass
                 photo.settings.flat_field = g.flat_field or None
                 photo.settings.light = pref("light")       # the setup of now, not of last time
+                photo.settings.stock_look = engine.stock_look_for(g.stock)   # the stock looks of now too
                 photo.exif = dict(e.get("exif") or {})
                 auto = engine.Settings()                         # undo still leads back to the automatic conversion
                 for f in NOT_EDITS:

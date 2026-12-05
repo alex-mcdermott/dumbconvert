@@ -35,3 +35,16 @@ The NLP numbers come from Negative Lab Pro Standalone 1.0.0 (engine 2) with all 
 | DumbConvert | 10.1 | 12.3 | +1.9 |
 | Middle ground | 8.6 | 11.2 | +2.1 |
 | NLP Desktop | 8.6 | 11.1 | +0.3 |
+
+## Stocks with their own look
+
+NLP renders Harman Phoenix 200 (2023) about 14 L* brighter and much softer than DumbConvert, and the average look moves it little. Its tone was fitted on its own (all 11 tone and colour sliders on the plain DumbConvert look, from 27 frames of two rolls) and is in `engine.STOCK_LOOKS`. The NLP-based styles use it in place of their usual tone; the colour mixer and cast removal stay the style's. On the 14 frames held out (every third frame):
+
+| look | median | mean | dL* |
+|---|---|---|---|
+| DumbConvert | 11.8 | 12.2 | -13.6 |
+| Middle ground, usual tone | 10.9 | 11.0 | -11.3 |
+| Middle ground, Phoenix tone | 4.6 | 5.1 | -0.2 |
+| NLP Desktop, Phoenix tone | 5.1 | 5.1 | -0.4 |
+
+The fit sits near the ends of the sliders (density 0.15 of 0..3, contrast 1.87, saturation 0.66), so a frame's own Density can go only a little lower before it stops at zero.

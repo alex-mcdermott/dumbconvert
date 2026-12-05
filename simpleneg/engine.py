@@ -111,6 +111,7 @@ class Style:
     """A base look under every slider: a slider at its middle shows the style, and moves from there."""
     name: str
     add: tuple = ()                      # (Settings field, amount) added to a slider
+    tone: tuple = ()                     # the same, for the tone a stock's own look (STOCK_LOOKS) replaces
     saturation: float = 1.0              # multiplies Saturation
     cast_removal: float | None = None    # replaces Settings.cast_removal
     hsl_hue: tuple = (0.0,) * 8          # colour mixer, under the photo's own (colour film only)
@@ -135,13 +136,22 @@ _NLP_MIXER = ((0.253, 0.227, 0.020, -0.033, 0.317, -0.020, 0.0, 0.0),
               (0.12, -0.02, 0.19, 0.36, -0.02, 0.22, 0.0, 0.0))
 STYLES = {
     "dc": Style("DumbConvert"),
-    "middle": Style("Middle ground", add=_NLP_TONE, cast_removal=0.35,
+    "middle": Style("Middle ground", tone=_NLP_TONE, cast_removal=0.35,
                     hsl_hue=_NLP_MIXER[0], hsl_saturation=_NLP_MIXER[1]),
     # NLP's greys are neutral where DumbConvert's mid-tones are warm: cooler, less yellow, deep shadows kept
-    "nlp": Style("NLP Desktop", add=_NLP_TONE + (("cyan", -0.004), ("magenta", 0.008), ("yellow", -0.008), ("temp", -0.05)),
+    "nlp": Style("NLP Desktop", tone=_NLP_TONE, add=(("cyan", -0.004), ("magenta", 0.008), ("yellow", -0.008), ("temp", -0.05)),
                  cast_removal=0.35, hsl_hue=_NLP_MIXER[0], hsl_saturation=_NLP_MIXER[1], shadow_tint=(90.0, 0.02), exposure_keep=1.6),
 }
 DEFAULT_STYLE = "middle"
+# A stock NLP renders far from DumbConvert's average look gets its own tone in the NLP-based styles, in place
+# of _NLP_TONE (plain DumbConvert keeps its own). Fitted to NLP's exports of the stock's frames, held out by
+# frame (tools/nlp_styles/README.md). Set on a frame from its roll's stock: Settings.stock_look.
+STOCK_LOOKS = {
+    # Harman Phoenix 200 (2023): no masking dyes, so NLP prints it far brighter and softer than DumbConvert
+    "film-harman-phoenix-200": (("exposure", -0.381), ("contrast", 0.869), ("density", -0.849), ("saturation", -0.337),
+                                ("cyan", -0.013), ("magenta", -0.023), ("yellow", -0.034), ("highlight_tone", 0.575),
+                                ("shadow_tone", 0.773), ("white_point", -0.082)),
+}
 
 
 def styled(st: "Settings") -> tuple["Settings", Style]:
@@ -152,9 +162,11 @@ def styled(st: "Settings") -> tuple["Settings", Style]:
         return st, sty
     out = st.copy()
     out.style = "dc"
-    for f, v in sty.add:
+    tone = STOCK_LOOKS.get(st.stock_look, sty.tone) if sty.tone else ()
+    for f, v in tone + sty.add:
         setattr(out, f, getattr(out, f) + v)
     out.saturation *= sty.saturation
+    out.density, out.saturation = max(out.density, 0.0), max(out.saturation, 0.0)
     if sty.cast_removal is not None:
         out.cast_removal = sty.cast_removal
     if out.mode == "color":
@@ -287,6 +299,7 @@ class Settings:
     film: str = "Generic C41"    # crosstalk profile (dye unmix matrix); set from the roll's film stock
     paper: str = "lab"           # print look: "lab" = Lab print (PRINT_CHARACTER), "neutral" = none, else a NegPy paper
     style: str = field(default_factory=lambda: DEFAULT_STYLE)   # base look under the sliders: a key of STYLES
+    stock_look: str = ""         # the roll's stock, when it has its own look in STOCK_LOOKS (settings_for_stock)
     # The roll's one white balance (R, G, B multipliers) its camera RAWs decode on: a camera in auto
     # white balance balances each frame differently, and the same film base would read differently
     raw_wb: tuple | None = None
@@ -1792,8 +1805,10 @@ def settings_for_stock(st: Settings, stock: dict | None) -> None:
     """Adjustments that follow from the film stock, applied to a frame's settings.
 
     Only physical facts are applied: B&W film converts in B&W, and a colour film
-    uses its own dye-unmix matrix when NegPy has one. Look choices stay yours.
+    uses its own dye-unmix matrix when NegPy has one. Look choices stay yours, except
+    that a stock with its own look in STOCK_LOOKS is marked for the NLP-based styles.
     """
+    st.stock_look = stock_look_for(stock)
     if stock is None:                       # film not set (or cleared): the generic colour conversion
         st.grayscale, st.film, st.linked_range = False, CrosstalkProfiles.DEFAULT_NAME, False
         return
@@ -1802,6 +1817,11 @@ def settings_for_stock(st: Settings, stock: dict | None) -> None:
     st.linked_range = is_redscale(stock)
     if not bw:
         st.film = crosstalk_for_stock(stock)
+
+
+def stock_look_for(stock: dict | None) -> str:
+    """The stock's key in STOCK_LOOKS, or "" when it has no look of its own."""
+    return stock["id"] if stock and stock.get("id") in STOCK_LOOKS else ""
 
 
 def is_redscale(stock: dict | None) -> bool:
