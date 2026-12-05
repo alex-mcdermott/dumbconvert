@@ -1,5 +1,6 @@
 """Suggest Turns: which way is up, guessed from clear sky, and turned only when the person says so."""
 
+import shutil
 import unittest
 
 import numpy as np
@@ -7,7 +8,7 @@ import tifffile
 from PySide6.QtWidgets import QLabel
 
 import support
-from support import TMP, close, close_all, engine, idle, landscape, pump, scene, window
+from support import TMP, app, close, close_all, engine, idle, landscape, pump, scene, window
 from simpleneg import upright
 
 
@@ -178,6 +179,118 @@ class SuggestTurnsTest(unittest.TestCase):
         self.assertEqual(dlg.rows, [])
         self.assertIn("No turns to suggest", " ".join(lab.text() for lab in dlg.findChildren(QLabel)))
         dlg.reject()
+
+
+class OfferTurnsTest(unittest.TestCase):
+    """Suggest Turns offered by itself for a roll you add (a setting, on unless turned off): once its
+    thumbnails are in, only when something looks sideways, one dialog at a time, nothing turned until
+    accepted, and never for a session brought back."""
+
+    @classmethod
+    def setUpClass(cls):
+        SuggestTurnsTest.setUpClass()
+        cls.folder = SuggestTurnsTest.folder
+        cls.second = TMP / "rolls" / "Sky roll 2"
+        if not cls.second.exists():
+            shutil.copytree(cls.folder, cls.second)
+
+    def setUp(self):
+        self.win = None
+        self.opened = []                              # (roll, offered, thumbnails all in, another dialog open)
+        real, test = app.SuggestTurnsDialog, self
+
+        class Watched(real):
+            def __init__(self, parent, roll, found, offered=False):
+                g = next(g for g in parent.groups if g.name == roll)
+                ready = all((p.ok or p.failed) and p not in parent._thumb_busy and p not in parent._dirty_thumbs
+                            for p in g.photos)
+                other = parent._turns_dialog is not None and parent._turns_dialog.isVisible()
+                test.opened.append((roll, offered, ready, other))
+                super().__init__(parent, roll, found, offered)
+        app.SuggestTurnsDialog = Watched
+        self.addCleanup(setattr, app, "SuggestTurnsDialog", real)
+        app.set_pref("suggest_turns_new", True)
+        self.addCleanup(app.set_pref, "suggest_turns_new", False)
+
+    def tearDown(self):
+        if self.win is not None:
+            close(self.win)
+        close_all()
+
+    def offered(self, win, besides=None, seconds=30.0):
+        for _ in range(int(seconds / 0.05)):
+            pump(0.05)
+            dlg = win._turns_dialog
+            if dlg is not None and dlg is not besides and dlg.isVisible():
+                return dlg
+        return None
+
+    @staticmethod
+    def rotations(win) -> list:
+        return [[p.settings.rotation for p in g.photos] for g in win.groups]
+
+    def test_offered_once_the_thumbnails_are_in(self):
+        self.assertTrue(app.PREF_DEFAULTS["suggest_turns_new"], "on unless turned off")
+        win = self.win = window()
+        win.add_rolls([self.folder])
+        dlg = self.offered(win)
+        self.assertIsNotNone(dlg, "Suggest Turns was not offered for a roll with sideways frames")
+        self.assertEqual(self.opened, [("Sky roll", True, True, False)], "offered before the thumbnails were in")
+        photos = win.groups[0].photos
+        self.assertEqual(sorted(photos.index(p) + 1 for p, _, _ in dlg.rows), [2, 3, 4, 6])
+        self.assertIn("Settings", " ".join(lab.text() for lab in dlg.findChildren(QLabel)))
+        idle(win)
+        self.assertEqual(self.rotations(win), [[0] * 7], "a frame turned before the suggestion was accepted")
+        dlg.go.click()
+        idle(win)
+        self.assertEqual(self.rotations(win), [[0, 3, 1, 2, 0, 3, 0]])
+        pump(1.0)
+        idle(win)
+        self.assertEqual(len(self.opened), 1, "offered more than once")
+
+    def test_off_in_settings(self):
+        app.set_pref("suggest_turns_new", False)
+        win = self.win = window()
+        self.assertFalse(win.pref_suggest_turns.isChecked())
+        win.add_rolls([self.folder])
+        idle(win)
+        pump(1.5)
+        idle(win)
+        self.assertEqual(self.opened, [])
+        win.pref_suggest_turns.setChecked(True)       # the switch in Settings is the setting
+        self.assertTrue(app.pref("suggest_turns_new"))
+
+    def test_two_rolls_one_dialog_at_a_time(self):
+        win = self.win = window()
+        win.add_rolls([self.folder, self.second])
+        first = self.offered(win)
+        self.assertIsNotNone(first)
+        pump(1.5)
+        self.assertEqual(len(self.opened), 1, "a second dialog opened over the first")
+        first.reject()
+        second = self.offered(win, besides=first)
+        self.assertIsNotNone(second, "the second roll was not offered after the first")
+        self.assertEqual(sorted(roll for roll, *_ in self.opened), ["Sky roll", "Sky roll 2"])
+        self.assertFalse(any(other for *_, other in self.opened), "two Suggest Turns dialogs at once")
+        second.reject()
+        idle(win)
+        self.assertEqual(self.rotations(win), [[0] * 7, [0] * 7], "Cancel turned frames")
+
+    def test_not_for_a_restored_session(self):
+        app.set_pref("suggest_turns_new", False)
+        before = window()
+        before.add_rolls([self.folder])
+        idle(before)
+        data = before._session()
+        close(before)
+        app.set_pref("suggest_turns_new", True)
+        win = self.win = window()
+        win.restore_session(data)
+        idle(win)
+        pump(1.5)
+        idle(win)
+        self.assertEqual(len(win.groups[0].photos), 7)
+        self.assertEqual(self.opened, [], "offered for a roll brought back from a session")
 
 
 if __name__ == "__main__":

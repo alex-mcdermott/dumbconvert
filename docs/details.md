@@ -193,6 +193,10 @@ gets that point's place, altitude and time.
   ever turned without asking, because a guess from the picture is sometimes wrong: the person sees a
   wrong suggestion and unticks it, but a wrong turn made quietly would have to be found. Frames already
   turned, by you or in the scan's file (EXIF Orientation), are left as they are.
+  A roll you add (Add Roll, or dropped on the roll side) is looked at by itself once all its thumbnails
+  are in, and the same list opens if it has something to suggest; still nothing turns until you confirm.
+  Settings ▸ New frames ▸ **Suggest turns for new rolls** turns this off. Rolls brought back from a saved
+  session are not looked at again, and when several rolls are added their lists open one after another.
   The one cue is **clear sky**: smooth, bright blue along at least half of one side of the picture and
   none along the opposite side; that side goes up. On six real rolls (about 200 frames, the right way
   up taken from their finished frames in another converter) it suggested 8 turns, all right, but found
