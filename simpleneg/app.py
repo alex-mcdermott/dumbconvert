@@ -1053,7 +1053,7 @@ SYNC_GROUPS = {
     "colour": ("Colour (C / M / Y, temp, tint)", ("cyan", "magenta", "yellow", "temp", "tint")),
     "tone": ("Highlights and shadows", ("highlight_tone", "shadow_tone")),
     "refine": ("Sharpen, colour noise, glow", ("sharpen", "color_noise", "glow")),
-    "paper": ("Print look", ("paper",)),
+    "paper": ("Print look and style", ("paper", "style")),
     "points": ("Whites and blacks", ("white_point", "black_point")),
     "mixer": ("Colour mixer", ("hsl_hue", "hsl_saturation", "hsl_luminance")),
     "framing": ("Crop and rotation", ("rotation", "mirror", "fine_rotation", "crop", "auto_crop")),
@@ -5243,6 +5243,22 @@ class MainWindow(QMainWindow):
         line(finish, "color_noise", "Colour noise", 0.0, 1.0, unipolar=True)
         line(finish, "glow", "Glow", 0.0, 1.0, unipolar=True)
         finish.addSpacing(6)
+        style_row = QHBoxLayout()                  # the base look under every slider
+        style_row.setContentsMargins(0, 0, 0, 0)
+        style_name = QLabel("Style")
+        style_name.setStyleSheet(f"color: {COLORS['muted']}; font-size: 12px;")
+        style_name.setFixedWidth(LineSlider.LABEL_W)
+        style_row.addWidget(style_name)
+        self.style_box = exif_panel.ChevronCombo()
+        for key, name in engine.style_names():
+            self.style_box.addItem(name, key)
+        self.style_box.setToolTip("The base look under every slider. DumbConvert is its own conversion; Middle ground "
+                                  "takes Negative Lab Pro's brightness, cast removal and colour; NLP Desktop also its neutral "
+                                  "greys, and keeps more of each frame's own exposure in a roll")
+        self.style_box.setFocusPolicy(Qt.StrongFocus)
+        self.style_box.activated.connect(self._on_style)
+        style_row.addWidget(self.style_box, 1)
+        finish.addLayout(style_row)
         look = QHBoxLayout()                       # the print look: a paper or a minilab scanner's rendering
         look.setContentsMargins(0, 0, 0, 0)
         look_name = QLabel("Print look")
@@ -6553,7 +6569,8 @@ class MainWindow(QMainWindow):
                                           f"{d['bytes'] / 1e6:.1f} MB" if d["bytes"] else "") if x)
         st = p.settings
         look = dict(engine.print_looks(st.grayscale)).get(st.paper, "None")
-        conversion = "  ·  ".join(x for x in (look if not st.grayscale else "B&W" + (f", {look}" if look != "None" else ""),
+        conversion = "  ·  ".join(x for x in (engine.STYLES.get(st.style, engine.STYLES["dc"]).name,
+                                               look if not st.grayscale else "B&W" + (f", {look}" if look != "None" else ""),
                                                "RGB light" if st.light == "rgb" else "white light",
                                                "roll colour" if st.roll_floors else "own colour") if x)
 
@@ -6591,6 +6608,9 @@ class MainWindow(QMainWindow):
         self.sliders["color_noise"].setVisible(not st.grayscale)    # B&W has no colour noise to remove
         self.mixer.setVisible(not st.grayscale)                     # nor colours to mix
         self._fill_paper_box(st)
+        self.style_box.blockSignals(True)
+        self.style_box.setCurrentIndex(max(self.style_box.findData(st.style), 0))
+        self.style_box.blockSignals(False)
         self.wb_box.setVisible(not st.grayscale)                    # nor a white balance to set
         if self.bw_joke.isHidden() != (not st.grayscale):
             before = self.more_body.height()
@@ -6667,6 +6687,13 @@ class MainWindow(QMainWindow):
         self.paper_box.blockSignals(True)
         self.paper_box.setCurrentIndex(max(i, 0))      # a look of the other kind shows (and renders) as None
         self.paper_box.blockSignals(False)
+
+    def _on_style(self, _i: int = 0):
+        if not self.current:
+            return
+        self.current.settings.style = self.style_box.currentData() or engine.DEFAULT_STYLE
+        self._apply_to_selection()
+        self.edited()
 
     def _on_paper(self, _i: int = 0):
         if not self.current:

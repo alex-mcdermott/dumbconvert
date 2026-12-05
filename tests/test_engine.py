@@ -6,7 +6,7 @@ import numpy as np
 import tifffile
 from PIL import Image
 
-from support import DUST, TMP, engine, flat_photo, light_falloff, negative, raw_flat_photo, test_file
+from support import DUST, SHIPPED_STYLE, TMP, engine, flat_photo, light_falloff, negative, raw_flat_photo, test_file
 
 
 def render(path, st, size=1200, **kw):
@@ -895,3 +895,45 @@ class RedscaleTest(unittest.TestCase):
         engine.settings_for_stock(st, None)
         self.assertFalse(st.linked_range)
         self.assertFalse(engine.to_config(st).process.linked_range)
+
+
+class StyleTest(unittest.TestCase):
+    """A style is a base look under the sliders: "dc" changes nothing, the others move the sliders' middle."""
+
+    def test_dc_is_the_settings_as_they_are(self):
+        st = engine.Settings(style="dc")
+        self.assertIs(engine.styled(st)[0], st)
+
+    def test_new_photos_get_the_default_style(self):
+        self.assertEqual(SHIPPED_STYLE, "middle")
+        self.assertEqual(engine.Settings().style, engine.DEFAULT_STYLE)
+        self.assertEqual(engine.Settings(**{k: v for k, v in engine.asdict(engine.Settings()).items() if k != "style"}).style,
+                         engine.DEFAULT_STYLE, "a saved photo without a style does not get the default")
+
+    def test_a_style_moves_the_sliders_and_folds_once(self):
+        st = engine.Settings(style="middle")
+        out, sty = engine.styled(st)
+        add = dict(sty.add)
+        self.assertAlmostEqual(out.exposure, st.exposure + add["exposure"])
+        self.assertAlmostEqual(out.contrast, st.contrast + add["contrast"])
+        self.assertEqual(out.cast_removal, sty.cast_removal)
+        self.assertEqual(st.style, "middle", "the photo's own settings changed")
+        self.assertEqual(engine.styled(out)[0], out)
+
+    def test_the_colour_mixer_is_for_colour_film_only(self):
+        st = engine.Settings(style="middle")
+        self.assertNotEqual(engine.styled(st)[0].hsl_hue, st.hsl_hue)
+        bw = engine.Settings(style="middle", grayscale=True)
+        self.assertEqual(engine.styled(bw)[0].hsl_hue, bw.hsl_hue)
+
+    def test_each_style_renders_its_own_look(self):
+        f = test_file()
+        looks = {k: render(f, engine.Settings(style=k), 300) for k in engine.STYLES}
+        self.assertGreater(looks["middle"].mean(), looks["dc"].mean() + 2, "middle is not brighter than dc")
+        warmth = lambda im: float((im[..., 0] - im[..., 2]).mean())   # noqa: E731
+        self.assertLess(warmth(looks["nlp"]), warmth(looks["middle"]), "nlp greys are not cooler")
+
+    def test_exposure_keep_needs_a_roll(self):
+        st, sty = engine.styled(engine.Settings(style="nlp"))
+        ev, _ = engine._frame_look(test_file(), st, sty)
+        self.assertEqual(ev, 0.0)

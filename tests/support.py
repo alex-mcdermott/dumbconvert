@@ -38,6 +38,9 @@ from simpleneg import app, engine, exif_panel, keys  # noqa: E402, F401  (engine
 for _module in (app, keys, exif_panel):
     _module.QSettings = _isolated_settings
 app.MainWindow._recovery_path = staticmethod(lambda: TMP / "recovery.json")
+# The tests check the engine against DumbConvert's own look; StyleTest checks the styles over it
+SHIPPED_STYLE = engine.DEFAULT_STYLE
+engine.DEFAULT_STYLE = "dc"
 # A roll added opens Suggest Turns by itself when a frame looks sideways: only in the tests of that
 app.set_pref("suggest_turns_new", False)
 

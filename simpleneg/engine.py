@@ -17,7 +17,7 @@ to Settings, and map it in `to_config`.
 import sys
 import functools
 import threading
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -106,6 +106,105 @@ def _mixer(st: "Settings") -> tuple[tuple, tuple]:
             tuple(float(np.clip((1 + u) * (1 + p) - 1, -1.0, 1.0)) for u, p in zip(sat, ps)))   # chroma scales multiply
 
 
+@dataclass(frozen=True)
+class Style:
+    """A base look under every slider: a slider at its middle shows the style, and moves from there."""
+    name: str
+    add: tuple = ()                      # (Settings field, amount) added to a slider
+    saturation: float = 1.0              # multiplies Saturation
+    cast_removal: float | None = None    # replaces Settings.cast_removal
+    hsl_hue: tuple = (0.0,) * 8          # colour mixer, under the photo's own (colour film only)
+    hsl_saturation: tuple = (0.0,) * 8
+    shadow_tint: tuple = (0.0, 0.0)      # NegPy split toning: hue (CIELAB degrees), strength 0..1
+    highlight_tint: tuple = (0.0, 0.0)
+    # Per frame, on a scan with a path: the share of the frame's exposure difference from its roll it
+    # keeps (stops of print exposure per log10 of film density), and the share of the picture's own
+    # grey balance (auto_wb) laid under the C / M / Y sliders.
+    exposure_keep: float = 0.0
+    picture_balance: float = 0.0
+
+
+# Negative Lab Pro (Standalone 1.0, defaults) against DumbConvert on the same scans: its exports of
+# 32 rolls, frame by frame, and synthetic negatives of known density (tools/nlp_styles/README.md).
+# "middle" takes its tone, cast removal and colour; "nlp" also its neutral greys.
+_NLP_TONE = (("exposure", 0.105), ("contrast", 0.183), ("density", -0.136), ("highlight_tone", 0.080),
+             ("shadow_tone", 0.015), ("white_point", 0.075), ("black_point", -0.157))
+# Per colour-mixer band (red .. magenta): NLP's hue turn over HSL_HUE_DEGREES and chroma factor - 1.
+# Purple and magenta are left alone: too few of the measured frames hold those colours.
+_NLP_MIXER = ((0.253, 0.227, 0.020, -0.033, 0.317, -0.020, 0.0, 0.0),
+              (0.12, -0.02, 0.19, 0.36, -0.02, 0.22, 0.0, 0.0))
+STYLES = {
+    "dc": Style("DumbConvert"),
+    "middle": Style("Middle ground", add=_NLP_TONE, cast_removal=0.35,
+                    hsl_hue=_NLP_MIXER[0], hsl_saturation=_NLP_MIXER[1]),
+    # NLP's greys are neutral where DumbConvert's mid-tones are warm: cooler, less yellow, deep shadows kept
+    "nlp": Style("NLP Desktop", add=_NLP_TONE + (("cyan", -0.004), ("magenta", 0.008), ("yellow", -0.008), ("temp", -0.05)),
+                 cast_removal=0.35, hsl_hue=_NLP_MIXER[0], hsl_saturation=_NLP_MIXER[1], shadow_tint=(90.0, 0.02), exposure_keep=1.6),
+}
+DEFAULT_STYLE = "middle"
+
+
+def styled(st: "Settings") -> tuple["Settings", Style]:
+    """The settings with the photo's style folded into its sliders, and the style. The result's own
+    style is "dc", so folding it again changes nothing."""
+    sty = STYLES.get(st.style, STYLES["dc"])
+    if st.style == "dc":
+        return st, sty
+    out = st.copy()
+    out.style = "dc"
+    for f, v in sty.add:
+        setattr(out, f, getattr(out, f) + v)
+    out.saturation *= sty.saturation
+    if sty.cast_removal is not None:
+        out.cast_removal = sty.cast_removal
+    if out.mode == "color":
+        out.hsl_hue = tuple(float(np.clip(u + p, -1.0, 1.0)) for u, p in zip(out.hsl_hue, sty.hsl_hue))
+        out.hsl_saturation = tuple(float(np.clip((1 + u) * (1 + p) - 1, -1.0, 1.0))
+                                   for u, p in zip(out.hsl_saturation, sty.hsl_saturation))
+    return out, sty
+
+
+_frame_looks: dict[tuple, tuple] = {}
+_frame_looks_lock = threading.Lock()
+
+
+def _frame_look(path: Path, st: "Settings", sty: Style) -> tuple[float, tuple]:
+    """A style's per-frame part for this scan: an exposure offset (stops) and C / M / Y offsets.
+    `st` is already styled. Cached per scan and framing: the look sliders do not change it."""
+    if not (sty.exposure_keep or sty.picture_balance):
+        return 0.0, (0.0, 0.0, 0.0)
+    neutral, defaults = st.copy(), Settings(style="dc")
+    for f in _LOOK_FIELDS:
+        if f not in ("cyan", "magenta", "yellow", "temp", "tint"):    # the balance is measured on the style's own
+            setattr(neutral, f, getattr(defaults, f))
+    key = (source_hash(path), flat_profile_id(neutral), repr(neutral), sty)
+    with _frame_looks_lock:
+        if key in _frame_looks:
+            return _frame_looks[key]
+    ev = 0.0
+    if sty.exposure_keep and st.roll_floors and st.roll_ceils:
+        floors, ceils, _ = frame_bounds(path, neutral)
+        centre = float(np.mean(np.add(floors, ceils))) / 2
+        roll = float(np.mean(np.add(st.roll_floors, st.roll_ceils))) / 2
+        ev = sty.exposure_keep * (roll - centre)       # a denser frame (lower log transmittance) prints brighter
+    cmy = (0.0, 0.0, 0.0)
+    if sty.picture_balance and st.mode == "color":
+        trial = neutral.copy()
+        trial.exposure += ev / EXPOSURE_STOPS
+        c, m, y = auto_wb(path, trial, share=100)      # grey world, as NLP
+        cmy = tuple(sty.picture_balance * (v - getattr(trial, k)) for v, k in zip((c, m, y), ("cyan", "magenta", "yellow")))
+    with _frame_looks_lock:
+        if len(_frame_looks) > 2000:
+            for k in list(_frame_looks)[:500]:
+                del _frame_looks[k]
+        _frame_looks[key] = (ev, cmy)
+    return ev, cmy
+
+
+def style_names() -> list[tuple[str, str]]:
+    return [(k, s.name) for k, s in STYLES.items()]
+
+
 def print_looks(grayscale: bool) -> list[tuple[str, str]]:
     """(key, name) of the print looks for colour or B&W film, "None" first: NegPy's paper profiles,
     and for colour film the Lab print look right after None."""
@@ -187,6 +286,7 @@ class Settings:
     # Set automatically, not in the panel
     film: str = "Generic C41"    # crosstalk profile (dye unmix matrix); set from the roll's film stock
     paper: str = "lab"           # print look: "lab" = Lab print (PRINT_CHARACTER), "neutral" = none, else a NegPy paper
+    style: str = field(default_factory=lambda: DEFAULT_STYLE)   # base look under the sliders: a key of STYLES
     # The roll's one white balance (R, G, B multipliers) its camera RAWs decode on: a camera in auto
     # white balance balances each frame differently, and the same film base would read differently
     raw_wb: tuple | None = None
@@ -222,6 +322,12 @@ def to_config(st: Settings, uncropped: bool = False, path: Path | None = None,
     """`uncropped=True` renders the whole frame (used while editing the crop).
     `path` is the scan being rendered and `long_edge` its render size (None: the whole decode):
     Contrast measures the scan as that render will (see _with_contrast)."""
+    st, sty = styled(st)
+    if path is not None and (sty.exposure_keep or sty.picture_balance):
+        ev, cmy = _frame_look(path, st, sty)
+        st = st.copy()
+        st.exposure += ev / EXPOSURE_STOPS
+        st.cyan, st.magenta, st.yellow = (v + d for v, d in zip((st.cyan, st.magenta, st.yellow), cmy))
     flat = {
         "process_mode": MODES[st.mode],
         # The print look: "neutral" is NegPy's "Digital", an ideal print with no paper dyes. A look of
@@ -277,6 +383,9 @@ def to_config(st: Settings, uncropped: bool = False, path: Path | None = None,
         # straightening leaves empty wedges in the corners: crop them away (unless you cropped)
         "crop_to_valid": abs(st.fine_rotation) > 0.01,
     }
+    if st.mode == "color" and (sty.shadow_tint[1] or sty.highlight_tint[1]):
+        flat.update(shadow_tint_hue=sty.shadow_tint[0], shadow_tint_strength=sty.shadow_tint[1],
+                    highlight_tint_hue=sty.highlight_tint[0], highlight_tint_strength=sty.highlight_tint[1])
     matrix = None
     if st.mode == "color":
         # The built-in "Generic C41" is a constant in NegPy's code, not a file.
@@ -397,7 +506,8 @@ def _meter(path: Path, st: Settings, uncropped: bool = False, long_edge: int | N
     changes with the framing, the film, the roll and the render size, not with the look).
     The reading depends on the size and on how the scan was shrunk, so it is taken on the
     same downsample the render uses; a reading from another size prints another curve."""
-    neutral, defaults = st.copy(), Settings()
+    neutral, defaults = styled(st)[0].copy(), Settings()
+    defaults.style = "dc"
     for f in _LOOK_FIELDS:
         setattr(neutral, f, getattr(defaults, f))
     key = (source_hash(path), flat_profile_id(neutral), repr(neutral), uncropped, long_edge)
@@ -1367,7 +1477,8 @@ def write_dng(out: Path, path: Path, st: Settings, metadata=None, mosaic: bool =
 # ---------------------------------------------------------------------------
 # 4. Auto white balance (grey world)
 # ---------------------------------------------------------------------------
-def auto_wb(path: Path, st: Settings, point: tuple[float, float] | None = None) -> tuple[float, float, float]:
+def auto_wb(path: Path, st: Settings, point: tuple[float, float] | None = None,
+            share: float = 30) -> tuple[float, float, float]:
     """Find C/M/Y values that make the picture's neutral tones grey.
 
     Idea: the least colourful pixels in a photo (walls, clouds, asphalt,
@@ -1377,6 +1488,8 @@ def auto_wb(path: Path, st: Settings, point: tuple[float, float] | None = None) 
 
     With `point` (x, y from 0 to 1 in the picture) it neutralizes the small area you clicked
     instead: the white-balance picker. Click something that should be grey or white.
+    `share` is the percentage of the least colourful pixels taken as grey: 100 averages the whole
+    picture (grey world), so the balance follows what is in the frame.
     """
     trial = st.copy()
     for _ in range(8 if point is not None else 6):
@@ -1394,7 +1507,7 @@ def auto_wb(path: Path, st: Settings, point: tuple[float, float] | None = None) 
         logs = np.log(px + 1e-3)
         cast = logs - logs.mean(axis=1, keepdims=True)   # per-pixel colour offset
         chroma = np.abs(cast).max(axis=1)
-        neutral = cast if point is not None else cast[chroma <= np.percentile(chroma, 30)]
+        neutral = cast if point is not None else cast[chroma <= np.percentile(chroma, share)]
         error = neutral.mean(axis=0)                # >0 = channel too strong
         # More cyan removes red, more magenta removes green, more yellow removes blue.
         # Raising a filter by 1.0 lowers its channel by roughly 0.6 in log terms.
