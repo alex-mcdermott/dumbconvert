@@ -621,7 +621,7 @@ def button(text: str, slot=None, name: str = "") -> QPushButton:
 
 # Preferences: the few choices that outlive a session (the Settings tab). Stored by macOS in
 # ~/Library/Preferences, next to the key bindings and the camera / lens presets.
-PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple"}
+PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "suggest_turns_new": True, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple"}
 
 
 def pref(key: str):
@@ -3244,8 +3244,9 @@ class SuggestTurnsDialog(QDialog):
     TURNS = {1: "↺ Left", 3: "↻ Right", 2: "180°"}     # quarter turns counter-clockwise -> its name
     TILE = 168                                          # the pictures fit in a square this size
 
-    def __init__(self, parent, roll: str, found: list):
-        """`found`: (photo, frame number, quarter turns counter-clockwise of the picture as shown)."""
+    def __init__(self, parent, roll: str, found: list, offered: bool = False):
+        """`found`: (photo, frame number, quarter turns counter-clockwise of the picture as shown).
+        `offered`: opened by itself for a roll just added, not asked for."""
         from PySide6.QtWidgets import QGridLayout
         super().__init__(parent)
         self.setWindowTitle("Suggest Turns")
@@ -3259,6 +3260,7 @@ class SuggestTurnsDialog(QDialog):
         hint = QLabel("Each is shown turned the suggested way. Untick a frame that was right as it was, or "
                       "choose another turn. The suggestions come from clear sky along one side of the "
                       "picture, so frames without it are not on the list: turn those yourself."
+                      + (" Offered for each roll you add: Settings can turn this off." if offered else "")
                       if found else
                       "A frame gets a suggestion when it has clear sky along one side and none along the "
                       "other. Frames already turned (by you, or in the scan's file) are left as they are. "
@@ -3405,6 +3407,9 @@ class MainWindow(QMainWindow):
         self.signals.sheet_progress.connect(self.on_sheet_progress)
         self.signals.turns.connect(self.on_turns)
         self._suggesting: set = set()                 # rolls whose frames are being looked at by Suggest Turns
+        self._turns_offered: set = set()              # ... of those, rolls just added (no messages, no empty dialog)
+        self._turns_waiting: list = []                # (roll, what was found, offered) for the next Suggest Turns dialog
+        self._turns_dialog = None
         self.signals.roll.connect(self.on_roll_analyzed)
         self.signals.roll_progress.connect(self.on_roll_progress)
         self.roll_progress = RollProgress()
@@ -4381,6 +4386,9 @@ class MainWindow(QMainWindow):
         lay = section("New frames")
         self.pref_autocrop = switch("auto_crop_new")
         row(lay, "Auto crop", "Crop the film border away on every frame you add (and after Reset).", self.pref_autocrop)
+        self.pref_suggest_turns = switch("suggest_turns_new")
+        row(lay, "Suggest turns for new rolls", "Once a roll you add has its thumbnails, offer Suggest Turns "
+            "if some frames look sideways or upside down. Nothing turns until you say so.", self.pref_suggest_turns)
 
         # While working
         lay = section("While working")
@@ -4772,6 +4780,7 @@ class MainWindow(QMainWindow):
                 continue
             g = Group(kind="roll", name=name or "Roll")
             self._add_group(g, imgs)
+            self._offer_turns(g)
             last = g
         if last:
             self.show_group(last)
@@ -7408,19 +7417,34 @@ class MainWindow(QMainWindow):
         self._flush_thumbs()
         self._look_for_turns(g)
 
+    def _offer_turns(self, g: Group):
+        """A roll just added: Suggest Turns once its thumbnails are in, if the Settings say so and there
+        is something to turn. Not for rolls brought back from a session, which open as they were left."""
+        if g.kind != "roll" or not pref("suggest_turns_new") or g in self._suggesting:
+            return
+        self._suggesting.add(g)
+        self._turns_offered.add(g)
+        self._look_for_turns(g)
+
     def _look_for_turns(self, g: Group):
+        offered = g in self._turns_offered
         if g not in self.groups:
             self._suggesting.discard(g)
+            self._turns_offered.discard(g)
             return
         # what is looked at is the filmstrip's thumbnail: wait until it shows the frame as it is now
-        if any(p in self._thumb_busy or p in self._dirty_thumbs or not (p.ok or p.failed) for p in g.photos):
-            self.statusBar().showMessage(f"Suggest Turns: waiting for the thumbnails of {g.name}…")
-            QTimer.singleShot(250, lambda: self._look_for_turns(g))
+        # (for a roll just added, also until its analysis, which draws the thumbnails again, is done)
+        if any(p in self._thumb_busy or p in self._dirty_thumbs or not (p.ok or p.failed) for p in g.photos) \
+                or (offered and g.analyzing):
+            if not offered:
+                self.statusBar().showMessage(f"Suggest Turns: waiting for the thumbnails of {g.name}…")
+            QTimer.singleShot(250, self, lambda: self._look_for_turns(g))
             return
         # frames already turned (by hand, or in the scan's own file) were decided by someone: left alone
         frames = [(p, p.thumb, p.settings.mirror) for p in g.photos
                   if p.ok and p.thumb is not None and p.settings.rotation % 4 == 0]
-        self.statusBar().showMessage(f"Suggest Turns: looking at {len(frames)} frames of {g.name}…")
+        if not offered:
+            self.statusBar().showMessage(f"Suggest Turns: looking at {len(frames)} frames of {g.name}…")
 
         def look():
             from . import upright
@@ -7434,19 +7458,41 @@ class MainWindow(QMainWindow):
 
     def on_turns(self, g: Group, result):
         self._suggesting.discard(g)
-        self.statusBar().showMessage("")
+        offered = g in self._turns_offered
+        self._turns_offered.discard(g)
+        if not offered:
+            self.statusBar().showMessage("")
         if g not in self.groups:
             return
         if isinstance(result, str):                   # "ERROR: ..."
-            self.statusBar().showMessage(f"Suggest Turns: {result[7:]}", 8000)
+            if not offered:
+                self.statusBar().showMessage(f"Suggest Turns: {result[7:]}", 8000)
             return
-        # a frame turned, flipped or removed meanwhile: its suggestion was for the picture before
-        found = [(p, g.photos.index(p) + 1, k) for p, k, mirrored in result
-                 if p in g.photos and p.settings.rotation % 4 == 0 and p.settings.mirror == mirrored]
-        dlg = SuggestTurnsDialog(self, g.name, found)
-        dlg.accepted.connect(lambda: self.apply_turns(dlg.turns()))
-        self._turns_dialog = dlg
-        dlg.open()
+        if offered and not (result and pref("suggest_turns_new")):
+            return                                    # offered by itself only when there is something to turn
+        self._turns_waiting.append((g, result, offered))
+        self._next_turns_dialog()
+
+    def _next_turns_dialog(self):
+        """One Suggest Turns dialog at a time: the next roll's waits for the open one to close."""
+        if self._turns_dialog is not None and self._turns_dialog.isVisible():
+            return
+        while self._turns_waiting:
+            g, result, offered = self._turns_waiting.pop(0)
+            if g not in self.groups:
+                continue
+            # a frame turned, flipped or removed meanwhile: its suggestion was for the picture before
+            found = [(p, g.photos.index(p) + 1, k) for p, k, mirrored in result
+                     if p in g.photos and p.settings.rotation % 4 == 0 and p.settings.mirror == mirrored]
+            if offered and not found:
+                continue
+            dlg = SuggestTurnsDialog(self, g.name, found, offered)
+            dlg.accepted.connect(lambda dlg=dlg: self.apply_turns(dlg.turns()))
+            # the next roll's list after this one's turns are made (accepted comes after finished)
+            dlg.finished.connect(lambda _r: QTimer.singleShot(0, self, self._next_turns_dialog))
+            self._turns_dialog = dlg
+            dlg.open()
+            return
 
     def apply_turns(self, turns: dict):
         """Turn these frames (photo -> quarter turns counter-clockwise of the picture as shown), as
