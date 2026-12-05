@@ -334,9 +334,10 @@ def _use_half_size_decode(raw: Any) -> bool:
 
 def _fast_decode_demosaic(raw: Any, demosaic: str) -> str:
     """The demosaic of a fast decode. X-Trans takes no half_size, so with no demosaic chosen it
-    takes PPG, LibRaw's 1-pass Markesteijn, as the PreviewManager fast path does."""
+    takes LINEAR: a shrunk render cannot tell it from Markesteijn, which LibRaw runs on one core
+    where it is built without OpenMP (macOS)."""
     if DemosaicMode(demosaic) == DemosaicMode.AUTO and not isinstance(raw, NonStandardFileWrapper) and is_xtrans(raw):
-        return DemosaicMode.PPG
+        return DemosaicMode.LINEAR
     return demosaic
 
 
@@ -1098,7 +1099,7 @@ class ImageProcessor:
 
         `fast` allows a half-size decode (contact-sheet tiles); ignored where
         half_size would distort colors (see _use_half_size_decode), and an
-        X-Trans scan takes a 1-pass demosaic instead (_fast_decode_demosaic).
+        X-Trans scan takes a linear demosaic instead (_fast_decode_demosaic).
 
         `wb_override` decodes on someone else's white balance instead of this file's own.
         Frames of one bracket must share a scale or the exposure ratios solved between them
