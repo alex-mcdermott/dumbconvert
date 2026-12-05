@@ -15,8 +15,10 @@ How it fits together:
 The scan's own date and place are not the film's. The camera that photographed the negative
 wrote its DateTimeOriginal (when the scan was made) and, with a phone link, the GPS of the desk it
 stood on. So a value is only taken when it is not the scanning camera's own:
-  * a date counts when it differs from the scan's DateTimeDigitized (CreateDate). The app rewrites
-    DateTimeOriginal but never DateTimeDigitized, so that one still says when the scan was made.
+  * a date counts when it is more than an hour from the scan's DateTimeDigitized (CreateDate). The
+    app rewrites DateTimeOriginal but never DateTimeDigitized, so that one still says when the scan
+    was made (a camera may put a minute between the two of its own; a film was never shot, developed
+    and scanned within the hour).
     A file without DateTimeDigitized: the date counts only with its offset from UTC (an app that
     dates film writes one; scanner software rarely does).
   * a place counts unless it looks like the scanning camera's fix: the date beside it was not
@@ -34,7 +36,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -90,6 +92,9 @@ class Found:
     date: str = ""                 # "YYYY-MM-DD HH:MM:SS" (+ "+hh:mm"), as engine.normalize_date keeps it
     gps: str = ""                  # "lat, lon", as the Location field stores it
     altitude: float | None = None  # metres
+    # What the scan carried that is the scanning camera's own, so not taken: says why nothing came in
+    scan_date: bool = field(default=False, compare=False)
+    scan_gps: bool = field(default=False, compare=False)
 
 
 @dataclass
@@ -114,14 +119,30 @@ def read_frame(path: Path) -> Found:
     scan = own.scan if own else ""
     scan_offset = own.scan_offset if own else ""
     for s in sources:
-        date_is_film = bool(s.date) and (s.date != scan if scan else bool(s.offset))
+        date_is_film = bool(s.date) and (not _is_scan_date(s.date, s.offset, scan, scan_offset) if scan
+                                         else bool(s.offset))
         if date_is_film and not out.date:
             out.date = s.date + s.offset
-        if s.lat is not None and s.lon is not None and not out.gps and \
-                not (not date_is_film and _near_scan(s.gps_utc, scan, scan_offset)):
+        out.scan_date |= bool(s.date) and not date_is_film
+        if s.lat is None or s.lon is None or out.gps:
+            continue
+        if not date_is_film and _near_scan(s.gps_utc, scan, scan_offset):
+            out.scan_gps = True
+        else:
             out.gps = f"{s.lat:.6f}, {s.lon:.6f}"
             out.altitude = s.altitude
     return out
+
+
+def _is_scan_date(date: str, offset: str, scan: str, scan_offset: str) -> bool:
+    """Is this date the scan's own: within an hour of DateTimeDigitized (in UTC when both have an offset)?"""
+    try:
+        a, b = (datetime.strptime(t, "%Y-%m-%d %H:%M:%S") for t in (date, scan))
+    except ValueError:
+        return date == scan
+    if offset and scan_offset:
+        a, b = a - _offset(offset), b - _offset(scan_offset)
+    return abs(a - b) <= timedelta(hours=1)
 
 
 def _near_scan(gps_utc: datetime | None, scan: str, offset: str) -> bool:

@@ -92,6 +92,19 @@ class ReadFrameTest(unittest.TestCase):
         raf.with_suffix(".xmp").write_text(LIGHTROOM_SIDECAR, encoding="utf-8")
         self.assertEqual(geotag.read_frame(raf), geotag.Found(), "a Lightroom sidecar's copy of them was imported")
 
+    def test_why_nothing_was_taken(self):
+        found = geotag.read_frame(fake_raf("scan-only.raf", exif()))
+        self.assertEqual((found.scan_date, found.scan_gps), (True, True))
+        found = geotag.read_frame(fake_raf("bare.raf", exif(dto=None, digitized=None, gps=None)))
+        self.assertEqual((found.scan_date, found.scan_gps), (False, False))
+
+    def test_a_camera_minute_between_its_two_dates_is_still_the_scan(self):
+        # An X-T5 scan whose DateTimeOriginal is a minute after its DateTimeDigitized, untouched by any app
+        raf = fake_raf("minute.raf", exif(dto=b"2026:05:11 23:17:21"))
+        found = geotag.read_frame(raf)
+        self.assertEqual(found, geotag.Found(), "the scanning camera's date and the desk's GPS were imported")
+        self.assertTrue(found.scan_date and found.scan_gps)
+
     def test_geotagger_written_into_the_raf_itself(self):
         # Embedded mode, film mode: DateTimeOriginal is the film's, DateTimeDigitized still the scan's
         film_gps = {**CAMERA_GPS, 2: ((48, 1), (51, 1), (2400, 100)), 4: ((2, 1), (17, 1), (4000, 100)),
@@ -230,7 +243,42 @@ class GeotagWindowTest(unittest.TestCase):
         self.assertEqual(fields["gps_alt"], "12.5")
         meta = engine.metadata_from_exif(fields, g.name, 1)
         self.assertEqual((meta.capture_date, meta.gps_altitude), ("2024-06-21 14:32:05+02:00", 12.5))
-        self.assertIn("2 of 2 frames got a place", win.statusBar().currentMessage())
+        self.assertIn("2 of 2 frames got a date, 2 a place", win.statusBar().currentMessage())
+
+    def test_the_import_says_why_nothing_came_in(self):
+        win, g = self.win, self.g
+        win.import_geotags(g)                                   # the test scans carry no EXIF at all
+        msg = win.statusBar().currentMessage()
+        self.assertIn("No dates or places found in", msg)
+        self.assertIn("the scans carry no date or GPS", msg)
+        self.assertIn("Geotag in Geotagger…", msg)
+        saved = geotag.read_frame
+        self.addCleanup(lambda: setattr(geotag, "read_frame", saved))
+        geotag.read_frame = lambda path: geotag.Found(scan_date=True, scan_gps=True)    # X-T5 scans, untagged
+        win.import_geotags(g)
+        self.assertIn("only the scanning camera's own date and GPS", win.statusBar().currentMessage())
+        geotag.read_frame = lambda path: geotag.Found(scan_date=True)                   # DNGs from Lightroom
+        geotag.find_app = lambda: ""
+        win.import_geotags(g)
+        msg = win.statusBar().currentMessage()
+        self.assertIn("only the scanning camera's own date.", msg)
+        self.assertIn("choose a geotagging app in Settings", msg)
+
+    def test_a_partial_import_shows_at_once_and_counts_the_rest(self):
+        win, g = self.win, self.g
+        g.photos[0].path.with_suffix(".xmp").write_text(FILM_SIDECAR.format(date="2024-06-21T14:32:05+02:00"),
+                                                        encoding="utf-8")
+        saved = geotag.read_frame
+        self.addCleanup(lambda: setattr(geotag, "read_frame", saved))
+        geotag.read_frame = lambda path: saved(path) if path == g.photos[0].path else geotag.Found(scan_date=True)
+        win.set_tab(1)                                          # Exif tab, on the first frame
+        win.current = g.photos[0]
+        win.import_geotags(g)
+        self.assertEqual(win.statusBar().currentMessage(),
+                         f"Dates and places for {g.name}: 1 of 2 frames got a date, 1 a place; "
+                         "1 frame with only the scanning camera's own date.")
+        date = win.exif_panel.widgets["capture_date"]
+        self.assertEqual(date.iso(), "2024-06-21 14:32:05+02:00", "the Exif tab did not show the import")
 
     def test_an_import_replaces_an_earlier_import_but_never_what_you_set(self):
         win, g = self.win, self.g
