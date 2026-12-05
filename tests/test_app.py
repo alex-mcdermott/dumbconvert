@@ -7,7 +7,7 @@ import sys
 import time
 import unittest
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QCompleter, QLabel
 
@@ -1586,15 +1586,16 @@ class AnalyseRollAgainTest(AppTestCase):
         steps = [(len(ph.history), ph.hindex) for ph in g.photos]
         menus = []
 
-        def run(menu, *_args):                    # the roll's right-click menu, without showing it
+        def choose():                             # inside the roll's right-click menu, once it is open
+            menu = next((w for w in QApplication.topLevelWidgets() if isinstance(w, app.QMenu) and w.isVisible()), None)
+            if menu is None:
+                QTimer.singleShot(20, choose)
+                return
             menus.append([a.text() for a in menu.actions()])
             next(a for a in menu.actions() if a.text() == "Analyse Roll Again").trigger()
-        real = app.QMenu.exec
-        app.QMenu.exec = run
-        try:
-            win._group_menu(g, QPoint(0, 0))
-        finally:
-            app.QMenu.exec = real
+            menu.close()
+        QTimer.singleShot(0, choose)
+        win._group_menu(g, QPoint(0, 0))
         self.assertIn("Analyse Roll Again", menus[0])
         self.assertTrue(g.analyzing and not g.analyzed, "the roll is not being analysed again")
         self.assertIn("analysing", win.roll_progress.label.text())
