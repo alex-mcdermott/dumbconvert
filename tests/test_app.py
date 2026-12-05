@@ -1614,6 +1614,69 @@ class RollProgressTest(AppTestCase):
         g.analyzing = False
 
 
+class AnalyseRollAgainTest(AppTestCase):
+    """A roll is analysed when it is added, on the whole scan: right-click the roll > Analyse Roll
+    Again measures it once more inside each frame's crop, keeping the frames' own edits."""
+
+    def test_analysing_again_measures_inside_the_crops(self):
+        import tifffile
+        folder = support.TMP / "rolls" / "Black edge roll"
+        if not folder.exists():
+            for i in range(3):                    # a light leak down the left of every scan: fogged, black film
+                path = support.negative(folder / f"frame{i + 1:02d}.tif", exposure=0.8 + 0.15 * i)
+                scan = tifffile.imread(path)
+                scan[:, :scan.shape[1] // 4] = 130
+                tifffile.imwrite(path, scan, photometric="rgb")
+        self.win = win = window()
+        win.add_rolls([folder])
+        idle(win)
+        g = win.group
+        win._set_roll_stock(g, "other-color")
+        idle(win, 300)
+        self.assertTrue(g.analyzed)
+        whole = g.photos[1].settings.roll_floors
+        self.assertIsNotNone(whole)
+        crop = (0.3, 0.1, 0.9, 0.9)               # the black band left out
+        for ph in g.photos:
+            ph.settings.crop = crop
+            ph.settings.density = 1.2
+            win._commit_history(ph)
+        idle(win)
+        steps = [(len(ph.history), ph.hindex) for ph in g.photos]
+        menus = []
+
+        def run(menu, *_args):                    # the roll's right-click menu, without showing it
+            menus.append([a.text() for a in menu.actions()])
+            next(a for a in menu.actions() if a.text() == "Analyse Roll Again").trigger()
+        real = app.QMenu.exec
+        app.QMenu.exec = run
+        try:
+            win._group_menu(g, QPoint(0, 0))
+        finally:
+            app.QMenu.exec = real
+        self.assertIn("Analyse Roll Again", menus[0])
+        self.assertTrue(g.analyzing and not g.analyzed, "the roll is not being analysed again")
+        self.assertIn("analysing", win.roll_progress.label.text())
+        idle(win, 300)
+        self.assertTrue(g.analyzed and not g.analyzing)
+        self.assertEqual(win.roll_progress.label.text(), f"{g.name}: roll analysed")
+        inside = g.photos[1].settings.roll_floors
+        self.assertIsNotNone(inside)
+        self.assertGreater(min(inside) - min(whole), 0.5,
+                           "the black band outside the crop still sets the roll's film floor")
+        for ph, step in zip(g.photos, steps):
+            self.assertEqual(ph.settings.crop, crop)
+            self.assertEqual(ph.settings.density, 1.2, "a frame lost its own edit")
+            self.assertIsNone(ph.settings.analysis_rect, "the frame's own measuring area changed")
+            self.assertEqual((len(ph.history), ph.hindex), step, "analysing became an undo step")
+        self.assertIsNotNone(win.current)
+        win.undo()                                # the frame's last edit: the new baseline stays
+        self.assertIsNone(win.current.settings.crop, "undo did not reach the frame's own edit")
+        self.assertEqual(win.current.settings.roll_floors, inside)
+        self.assertIn("analyse_roll", win._action_functions(), "no key can analyse the roll again")
+        self.assertNotIn("analyse_roll", app.keys.DEFAULT_BINDINGS.values())
+
+
 class SessionSaveTest(AppTestCase):
     """The save icon keeps the session; quitting asks to save; the next start offers it back.
     Only a crash leaves work behind without a save."""

@@ -95,6 +95,7 @@ ACTIONS = [
     Action("redo", "Redo", "Redo", "other", repeat=True),
     Action("export", "Export…", "Export", "other"),
     Action("contact_sheet", "Contact sheet of this roll…", "Sheet", "other"),
+    Action("analyse_roll", "Analyse this roll again, each frame inside its crop", "Analyse", "other"),
     Action("geotag", "Geotag this roll in the geotagging app (Geotagger)…", "Geotag", "other"),
     Action("geotag_import", "Import dates and places from the roll's scans", "Places", "other"),
     Action("rename_scans", "Rename scans (the selected frames, else the roll)…", "Rename", "other"),
