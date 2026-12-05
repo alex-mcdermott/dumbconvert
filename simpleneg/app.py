@@ -6474,11 +6474,15 @@ class MainWindow(QMainWindow):
         from . import geotag
         g = g or self.group
         counts = {"capture_date": 0, "gps": 0, "kept": 0, "replaced": 0}
+        scan = {"date": 0, "GPS": 0}                  # frames with only the scanning camera's own date / GPS
         if not g or not g.photos:
             self.statusBar().showMessage("Select a roll on the left to import its dates and places.", 5000)
             return counts
         for p in g.photos:
             found = geotag.read_frame(p.path)
+            if not (found.date or found.gps):
+                scan["date"] += found.scan_date
+                scan["GPS"] += found.scan_gps
             for key, value in (("capture_date", found.date), ("gps", found.gps)):
                 if not value:
                     continue
@@ -6496,17 +6500,24 @@ class MainWindow(QMainWindow):
                     else:
                         p.exif.pop("gps_alt", None)
         n, places, dates = len(g.photos), counts["gps"], counts["capture_date"]
+        own = " and ".join(k for k, v in scan.items() if v)     # "date", "GPS" or "date and GPS"
         if not (places or dates or counts["kept"]):
-            msg = (f"No dates or places found in the scans of {g.name}. Place the frames in "
-                   f"{geotag.app_name(self.geotag_app())}, save there, then import again.")
+            app_ = self.geotag_app()
+            first = (f"Geotag in {geotag.app_name(app_)}…" if app_ else
+                     "choose a geotagging app in Settings, under Dates and places")
+            why = f"the scans carry only the scanning camera's own {own}" if own else "the scans carry no date or GPS"
+            msg = f"No dates or places found in {g.name}: {why}. Geotag them first ({first}) or add an XMP sidecar"
         else:
-            msg = f"{g.name}: {places} of {n} frames got a place, {dates} a date from the scans"
+            msg = f"Dates and places for {g.name}: {dates} of {n} frames got a date, {places} a place"
             if counts["replaced"]:
                 msg += f"; {counts['replaced']} replaced an earlier import"
             if counts["kept"]:
                 msg += (f"; {counts['kept']} value{'s' if counts['kept'] != 1 else ''} you set here kept "
                         "(Clear Selected in the Exif tab, then import, to take the scans' one)")
-        self.statusBar().showMessage(msg + ".", 12000)
+            if own:
+                rest = max(scan.values())
+                msg += f"; {rest} frame{'s' if rest != 1 else ''} with only the scanning camera's own {own}"
+        self.statusBar().showMessage(msg + ".")                  # stays until the next message
         self.refresh_exif()
         return counts
 

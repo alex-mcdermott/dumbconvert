@@ -130,10 +130,11 @@ gets that point's place, altitude and time.
   EXIF (DNG, TIFF, JPEG, and the JPEG preview inside a Fujifilm RAF). No exiftool is needed.
 - **The scan's own date and GPS are never taken for the film's.** The camera that photographed the negative
   wrote its own *DateTimeOriginal* (when the scan was made), and with a phone link the GPS of the desk it
-  stood on. So a date only counts when it differs from the scan's *DateTimeDigitized*, which geotagging
-  apps leave alone (a file without one: only a date with its UTC offset counts). A place counts unless it is
+  stood on. So a date only counts when it is more than an hour from the scan's *DateTimeDigitized*, which
+  geotagging apps leave alone (a file without one: only a date with its UTC offset counts). A place counts unless it is
   the scanning camera's fix: a GPS time within a day of the scan, beside a date that was not changed. A pin
-  set by hand (no GPS time) and a place from the film's track always count.
+  set by hand (no GPS time) and a place from the film's track always count. When nothing comes in, the
+  status bar says why (for example: the scans carry only the scanning camera's own date and GPS).
 - Geotagger writes into DNG, TIFF and JPEG scans; a RAF gets a sidecar, the file itself or both, as its
   setting *Saving locations* says. All three are read. Turn on its film mode (Ctrl+M) before placing scans:
   without it a scan keeps the scanning time, and only its place comes in. A TIFF export carries the GPS in
