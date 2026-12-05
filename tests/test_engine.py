@@ -913,12 +913,31 @@ class StyleTest(unittest.TestCase):
     def test_a_style_moves_the_sliders_and_folds_once(self):
         st = engine.Settings(style="middle")
         out, sty = engine.styled(st)
-        add = dict(sty.add)
+        add = dict(sty.tone + sty.add)
         self.assertAlmostEqual(out.exposure, st.exposure + add["exposure"])
         self.assertAlmostEqual(out.contrast, st.contrast + add["contrast"])
         self.assertEqual(out.cast_removal, sty.cast_removal)
         self.assertEqual(st.style, "middle", "the photo's own settings changed")
         self.assertEqual(engine.styled(out)[0], out)
+
+    def test_a_stock_with_its_own_look_replaces_the_styles_tone(self):
+        st = engine.Settings(style="middle")
+        engine.settings_for_stock(st, engine.stock_by_id("film-harman-phoenix-200"))
+        self.assertEqual(st.stock_look, "film-harman-phoenix-200")
+        look = dict(engine.STOCK_LOOKS[st.stock_look])
+        out, sty = engine.styled(st)
+        self.assertAlmostEqual(out.contrast, st.contrast + look["contrast"])
+        self.assertAlmostEqual(out.density, st.density + look["density"])
+        self.assertEqual(out.hsl_hue, engine.styled(engine.Settings(style="middle"))[0].hsl_hue, "the colour stays the style's")
+        st.density = 0.5                                   # below the look's own: a print can't go under no density
+        self.assertEqual(engine.styled(st)[0].density, 0.0)
+        st.style = "dc"
+        self.assertIs(engine.styled(st)[0], st, "plain DumbConvert took the stock's look")
+        engine.settings_for_stock(st, engine.stock_by_id("film-harman-phoenix-ii-200"))
+        self.assertEqual(st.stock_look, "")
+        engine.settings_for_stock(st, engine.stock_by_id("film-harman-phoenix-200"))
+        engine.settings_for_stock(st, None)
+        self.assertEqual(st.stock_look, "")
 
     def test_the_colour_mixer_is_for_colour_film_only(self):
         st = engine.Settings(style="middle")
